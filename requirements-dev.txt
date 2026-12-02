@@ -1,0 +1,12 @@
+# Ferramentas de desenvolvimento (testes e exploração). Instalação:
+#   python -m venv .venv
+#   .venv\Scripts\python -m pip install -r requirements-dev.txt     (Linux/macOS: .venv/bin/python)
+-r api/requirements.txt
+
+pytest==9.2.0
+httpx==0.29.0
+psycopg[binary]==3.3.9
+PyYAML==6.0.4
+jupyterlab==4.6.6
+ipykernel==7.4.0
+nbconvert==7.17.2

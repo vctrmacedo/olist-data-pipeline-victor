@@ -1,0 +1,36 @@
+# Cluster Kubernetes local (kind). O script scripts/subir.* troca __DADOS_DIR__
+# pela pasta api/dados deste computador e cria o cluster com este arquivo.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: olist
+nodes:
+  - role: control-plane
+    # Versão do Kubernetes fixada (com digest, para ser reproduzível).
+    image: kindest/node:v1.35.8@sha256:07b2536e30b803ed61d1677a79df6115f798ce64c80f9e22f6ed45afd09323c0
+    extraMounts:
+      # Pasta dos CSVs da Olist, lida pela API (fora do Git).
+      - hostPath: __DADOS_DIR__
+        containerPath: /dados
+        readOnly: true
+    # Portas expostas só neste computador (127.0.0.1), nunca na rede.
+    extraPortMappings:
+      - containerPort: 30432   # Postgres
+        hostPort: 5432
+        listenAddress: "127.0.0.1"
+        protocol: TCP
+      - containerPort: 30900   # MinIO (API S3)
+        hostPort: 9000
+        listenAddress: "127.0.0.1"
+        protocol: TCP
+      - containerPort: 30901   # MinIO (console)
+        hostPort: 9001
+        listenAddress: "127.0.0.1"
+        protocol: TCP
+      - containerPort: 30800   # API Olist (fase 2)
+        hostPort: 8000
+        listenAddress: "127.0.0.1"
+        protocol: TCP
+      - containerPort: 30300   # Metabase (fase 8)
+        hostPort: 3000
+        listenAddress: "127.0.0.1"
+        protocol: TCP

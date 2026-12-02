@@ -1,0 +1,30 @@
+# Spark Operator (chart kubeflow spark-operator 2.6.0): executa cada job PySpark declarado num SparkApplication.
+fullnameOverride: spark-operator
+
+controller:
+  replicas: 1
+  workers: 2
+  leaderElection:
+    enable: false          # uma réplica só: não precisa de eleição de líder
+  resources:               # memória adaptativa: pede pouco, pode crescer até o teto
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      memory: 512Mi
+
+# Sem o webhook: os Secrets chegam aos pods pelas opções nativas do Spark
+# (spark.kubernetes.driver.secretKeyRef.*), e não há certificados para gerenciar.
+webhook:
+  enable: false
+
+spark:
+  jobNamespaces:
+    - olist
+  serviceAccount:
+    create: true
+    name: spark            # a conta que o driver usa para criar os executores
+
+prometheus:
+  metrics:
+    enable: false

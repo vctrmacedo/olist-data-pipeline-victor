@@ -1,0 +1,44 @@
+# MinIO (chart oficial minio/minio 5.4.0, o último publicado).
+# As imagens oficiais (quay.io/minio e Docker Hub minio/) foram removidas dos registries,
+# então usamos o fork comunitário pgsty/minio, com a versão fixada.
+fullnameOverride: minio
+
+image:
+  repository: pgsty/minio
+  tag: RELEASE.2026-08-04T00-00-00Z
+  pullPolicy: IfNotPresent
+
+mcImage:
+  repository: pgsty/mc
+  tag: RELEASE.2026-11-12T00-00-00Z
+  pullPolicy: IfNotPresent
+
+mode: standalone
+replicas: 1
+existingSecret: minio-credentials        # criado pelo script de subida (rootUser e rootPassword)
+
+persistence:
+  enabled: true
+  size: 5Gi
+
+service:
+  type: NodePort
+  port: "9000"
+  nodePort: 30900                        # S3, exposto em 127.0.0.1:9000
+consoleService:
+  type: NodePort
+  port: "9001"
+  nodePort: 30901                        # console, exposto em 127.0.0.1:9001
+
+# Memória adaptativa: pede pouco, pode crescer até o teto.
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    memory: 1Gi
+
+buckets:
+  - name: datalake
+    policy: none
+    purge: false

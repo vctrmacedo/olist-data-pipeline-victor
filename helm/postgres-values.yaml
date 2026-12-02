@@ -1,0 +1,28 @@
+# Postgres (chart CloudPirates/postgres 0.22.1, imagem oficial do Docker Hub).
+# Instalado por scripts/subir.* com: helm upgrade --install postgres ... --version 0.22.1
+fullnameOverride: postgres
+
+image:
+  imagePullPolicy: IfNotPresent
+
+auth:
+  database: olist
+  existingSecret: postgres-credentials   # criado pelo script de subida (chave postgres-password)
+  secretKeys:
+    adminPasswordKey: postgres-password
+
+service:
+  type: NodePort
+  nodePort: 30432                        # exposto em 127.0.0.1:5432 pelo kind-config.yaml
+
+# Memória adaptativa: pede pouco, pode crescer até o teto.
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    memory: 1Gi
+
+persistence:
+  enabled: true
+  size: 5Gi

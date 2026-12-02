@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+# Sobe o ambiente completo do projeto num cluster kind local. Pode ser repetido sem quebrar nada.
+#   1. Confere os pré-requisitos (Docker ligado, kind, kubectl e Helm).
+#   2. Cria o cluster kind "olist" (se ainda não existir).
+#   3. Gera os Secrets com senhas aleatórias (só na primeira vez; nada vai para o Git).
+#   4. Instala Postgres e MinIO com Helm (versões fixadas) e cria o bucket "datalake".
+#   5. Aplica os scripts de sql/ no Postgres.
+#   6. Constrói a API Olist e a coloca no cluster.
+#   7. Roda a coleta (API -> schema raw), a menos que use --sem-coleta.
+set -euo pipefail
+
+SEM_COLETA=0
+for arg in "$@"; do
+  case "$arg" in
+    --sem-coleta) SEM_COLETA=1 ;;
+    *) echo "ERRO: opção desconhecida: $arg (use --sem-coleta para pular a coleta)" >&2; exit 1 ;;
+  esac
+done
+
+RAIZ="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CLUSTER=olist
+CTX="kind-${CLUSTER}"
+NS=olist
+PG_CHART='oci://registry-1.docker.io/cloudpirates/postgres'
+PG_VER='0.22.1'
+MINIO_VER='5.4.0'
+SPARK_OP_VER='2.6.0'
+PORTAS=(5432 9000 9001 8000 3000)
+
+passo() { printf '\n==> %s\n' "$1"; }
+erro()  { printf 'ERRO: %s\n' "$1" >&2; exit 1; }
+k()     { kubectl --context "$CTX" -n "$NS" "$@"; }
+
+novo_segredo() { LC_ALL=C tr -dc 'a-km-zA-HJ-NP-Z2-9' </dev/urandom | head -c 24 || true; }
+
+garantir_secret() {  # $1 = nome; demais = chave=valor
+  local nome="$1"; shift
+  if k get secret "$nome" >/dev/null 2>&1; then
+    echo "Secret $nome já existe (mantido)."; return
+  fi
+  local args=() par
+  for par in "$@"; do args+=("--from-literal=$par"); done
+  k create secret generic "$nome" "${args[@]}" >/dev/null
+  echo "Secret $nome criado."
+}
+
+# --- 1. Pré-requisitos ---
+passo 'Conferindo pré-requisitos'
+faltam=()
+for c in docker kind kubectl helm; do command -v "$c" >/dev/null 2>&1 || faltam+=("$c"); done
+[ ${#faltam[@]} -eq 0 ] || erro "Faltam programas no PATH: ${faltam[*]}"
+docker info >/dev/null 2>&1 || erro 'O Docker não está respondendo. Ligue o Docker e rode de novo.'
+echo 'Docker, kind, kubectl e Helm: ok.'
+
+DADOS_DIR="$RAIZ/api/dados"
+[ -f "$DADOS_DIR/olist_orders_dataset.csv" ] || \
+  echo "AVISO: os CSVs da Olist não estão em $DADOS_DIR. O cluster sobe, mas a API (fase 2) vai precisar deles." >&2
+
+# --- 2. Cluster ---
+passo "Cluster kind '$CLUSTER'"
+if kind get clusters 2>/dev/null | grep -qx "$CLUSTER"; then
+  echo 'Cluster já existe (mantido).'
+else
+  for p in "${PORTAS[@]}"; do
+    if (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then
+      erro "A porta $p já está em uso neste computador. Libere-a e rode de novo."
+    fi
+  done
+  # No Git Bash (Windows), kind precisa do caminho no formato C:/...
+  dados="$(cd "$DADOS_DIR" && { pwd -W 2>/dev/null || pwd; })"
+  tmp="$(mktemp)"
+  trap 'rm -f "$tmp"' EXIT
+  sed "s|__DADOS_DIR__|${dados}|" "$RAIZ/kind-config.yaml" > "$tmp"
+  kind create cluster --config "$tmp"
+fi
+kubectl --context "$CTX" wait --for=condition=Ready node --all --timeout=180s
+
+# --- 3. Namespace e Secrets ---
+passo 'Namespace e Secrets'
+kubectl --context "$CTX" get namespace "$NS" >/dev/null 2>&1 || kubectl --context "$CTX" create namespace "$NS"
+garantir_secret postgres-credentials "postgres-password=$(novo_segredo)"
+garantir_secret minio-credentials 'rootUser=olist' "rootPassword=$(novo_segredo)"
+
+# --- 4. Serviços de terceiros (Helm) ---
+passo 'Postgres (Helm)'
+helm upgrade --install postgres "$PG_CHART" --version "$PG_VER" \
+  --kube-context "$CTX" -n "$NS" -f "$RAIZ/helm/postgres-values.yaml" --wait --timeout 10m
+
+passo 'MinIO (Helm)'
+helm repo add minio https://charts.min.io/ --force-update >/dev/null
+helm upgrade --install minio minio/minio --version "$MINIO_VER" \
+  --kube-context "$CTX" -n "$NS" -f "$RAIZ/helm/minio-values.yaml" --wait --timeout 10m
+
+passo 'Spark Operator (Helm)'
+helm repo add spark-operator https://kubeflow.github.io/spark-operator --force-update >/dev/null
+helm upgrade --install spark-operator spark-operator/spark-operator --version "$SPARK_OP_VER" \
+  --kube-context "$CTX" -n "$NS" -f "$RAIZ/helm/spark-operator-values.yaml" --wait --timeout 10m
+
+# --- 5. Scripts SQL ---
+passo 'Scripts SQL (config, schema raw e schema gold)'
+k delete configmap sql-init --ignore-not-found
+k create configmap sql-init --from-file="$RAIZ/sql"
+k delete job init-db --ignore-not-found
+k apply -k "$RAIZ/k8s/base/init-db"
+if ! k wait --for=condition=complete job/init-db --timeout=300s; then
+  k logs job/init-db || true
+  erro 'O Job init-db não terminou com sucesso (veja o log acima).'
+fi
+k logs job/init-db
+
+# --- 6. API Olist ---
+# A tag da imagem é um hash do código: só reconstrói e recarrega quando algo muda.
+passo 'API Olist (imagem e Deployment)'
+if command -v sha256sum >/dev/null 2>&1; then hasher=(sha256sum); else hasher=(shasum -a 256); fi
+tag="$(cat "$RAIZ/api/main.py" "$RAIZ/api/requirements.txt" "$RAIZ/api/Dockerfile" | tr -d '\r' | "${hasher[@]}" | cut -c1-12)"
+imagem="olist-api:$tag"
+docker build -t "$imagem" "$RAIZ/api"
+if ! docker exec "${CLUSTER}-control-plane" sh -c "crictl images | grep -q 'olist-api.*$tag'" >/dev/null 2>&1; then
+  kind load docker-image "$imagem" --name "$CLUSTER"
+fi
+kubectl kustomize "$RAIZ/k8s/base/api" | sed "s|olist-api:local|$imagem|" | k apply -f -
+if ! k rollout status deployment/api --timeout=300s; then
+  k logs deployment/api --tail=30 || true
+  erro 'A API não ficou pronta (veja o log acima).'
+fi
+echo "API pronta: $imagem"
+
+# --- 7. Coleta ---
+if [ "$SEM_COLETA" -eq 1 ]; then
+  echo 'Coleta pulada (--sem-coleta). Para rodar depois: ./scripts/coletar.sh'
+else
+  "$RAIZ/scripts/coletar.sh"
+fi
+
+# --- Pronto ---
+passo 'Ambiente no ar'
+cat <<'EOF'
+Postgres        127.0.0.1:5432   banco: olist   usuário do banco: postgres
+MinIO (S3)      http://127.0.0.1:9000
+MinIO (console) http://127.0.0.1:9001   usuário do MinIO: olist
+API Olist       http://127.0.0.1:8000/docs
+Senhas          ./scripts/credenciais.sh
+Derrubar tudo   ./scripts/derrubar.sh
+EOF

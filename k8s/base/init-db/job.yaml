@@ -1,0 +1,48 @@
+# Aplica os scripts de sql/ no Postgres. Pode ser repetido: os scripts são idempotentes.
+# O script de subida recria o ConfigMap "sql-init" a partir da pasta sql/ e roda este Job.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: init-db
+spec:
+  backoffLimit: 3
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: psql
+          image: postgres:18.7
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: PGHOST
+              value: postgres
+            - name: PGUSER
+              value: postgres
+            - name: PGDATABASE
+              value: olist
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-credentials
+                  key: postgres-password
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              until pg_isready -q; do echo "aguardando o Postgres..."; sleep 2; done
+              for f in /sql/*.sql; do
+                echo "== $f"
+                psql -v ON_ERROR_STOP=1 -f "$f"
+              done
+          volumeMounts:
+            - name: sql
+              mountPath: /sql
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+      volumes:
+        - name: sql
+          configMap:
+            name: sql-init
