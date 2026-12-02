@@ -1,0 +1,32 @@
+# Configura o Metabase pela API: administrador, conexão com a Gold, perguntas e painel (bi/configurar_metabase.py).
+# Pode ser repetido: tudo é atualizado pelo nome. O script scripts/metabase.* cria o ConfigMap "bi-config" com os arquivos de bi/.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: metabase-setup
+spec:
+  backoffLimit: 2
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: configurar
+          image: python:3.12.16-slim-bookworm
+          imagePullPolicy: IfNotPresent
+          command: ["python", "/bi/configurar_metabase.py"]
+          env:
+            - { name: METABASE_URL, value: "http://metabase:3000" }
+            - { name: PYTHONUNBUFFERED, value: "1" }
+            - { name: PYTHONDONTWRITEBYTECODE, value: "1" }
+            - name: ADMIN_SENHA
+              valueFrom: { secretKeyRef: { name: metabase-credentials, key: admin-password } }
+            - name: BI_SENHA
+              valueFrom: { secretKeyRef: { name: metabase-credentials, key: bi-password } }
+          volumeMounts:
+            - { name: bi, mountPath: /bi }
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { memory: 256Mi }
+      volumes:
+        - name: bi
+          configMap: { name: bi-config }

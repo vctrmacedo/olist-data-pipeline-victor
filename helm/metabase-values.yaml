@@ -1,0 +1,47 @@
+# Metabase (chart pmint93/metabase 2.27.8; imagem oficial metabase/metabase com versão fixada).
+# Os dados do próprio Metabase (usuários, perguntas, painéis) ficam no Postgres, no banco "metabase",
+# com um usuário só dele. As senhas vêm do Secret "metabase-credentials", criado pelo script de subida.
+fullnameOverride: metabase
+
+image:
+  repository: metabase/metabase
+  tag: v0.61.21.2
+  pullPolicy: IfNotPresent
+
+database:
+  type: postgres
+  host: postgres
+  port: 5432
+  dbname: metabase
+  existingSecret: metabase-credentials
+  existingSecretUsernameKey: db-user
+  existingSecretPasswordKey: db-password
+  existingSecretEncryptionKeyKey: encryption-key
+
+service:
+  type: NodePort
+  externalPort: 3000
+  nodePort: 30300                        # exposto em 127.0.0.1:3000 pelo kind-config.yaml
+
+timeZone: UTC
+
+# Memória adaptativa: o teto do heap (-Xmx) fica abaixo do limite do container, que cobre também a memória fora do heap.
+extraEnv:
+  - name: JAVA_OPTS
+    value: "-Xmx768m"
+  - name: MB_CHECK_FOR_UPDATES
+    value: "false"
+  - name: MB_ANON_TRACKING_ENABLED
+    value: "false"
+  # Mapa dos estados (o gráfico "Faturamento por estado"). Pela API o Metabase recusa endereços internos
+  # (proteção SSRF); definido por variável de ambiente ele aceita o serviço "api" do próprio cluster.
+  # A chave, a região e a URL têm de bater com MAPA em bi/paineis.py.
+  - name: MB_CUSTOM_GEOJSON
+    value: '{"brasil_estados":{"name":"Estados do Brasil","url":"http://api:8000/mapas/brasil-estados.geojson","region_key":"sigla","region_name":"nome"}}'
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 640Mi
+  limits:
+    memory: 1536Mi

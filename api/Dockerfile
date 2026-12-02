@@ -10,6 +10,7 @@ COPY requirements.txt .
 RUN pip install -r requirements.txt
 
 COPY main.py .
+COPY mapas ./mapas
 
 # Usuário sem privilégios. Os CSVs vêm de uma pasta montada em /dados (somente leitura).
 USER 10001

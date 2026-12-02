@@ -1,0 +1,45 @@
+# Prepara o Postgres para o Metabase. Pode ser repetido: não duplica nada e reaplica as senhas do Secret.
+#   - banco "metabase" e usuário "metabase": onde o Metabase guarda os dados dele;
+#   - usuário "bi_leitor": só LEITURA no schema gold do banco "olist" (é por ele que o Metabase lê os dados).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: metabase-db
+spec:
+  backoffLimit: 3
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: psql
+          image: postgres:18.7
+          imagePullPolicy: IfNotPresent
+          env:
+            - { name: PGHOST, value: postgres }
+            - { name: PGUSER, value: postgres }
+            - { name: PGDATABASE, value: olist }
+            - name: PGPASSWORD
+              valueFrom: { secretKeyRef: { name: postgres-credentials, key: postgres-password } }
+            - name: MB_SENHA
+              valueFrom: { secretKeyRef: { name: metabase-credentials, key: db-password } }
+            - name: BI_SENHA
+              valueFrom: { secretKeyRef: { name: metabase-credentials, key: bi-password } }
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              until pg_isready -q; do echo "aguardando o Postgres..."; sleep 2; done
+              psql -v ON_ERROR_STOP=1 -v mb_senha="$MB_SENHA" -v bi_senha="$BI_SENHA" <<'SQL'
+              SELECT 'CREATE ROLE metabase LOGIN' WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'metabase') \gexec
+              ALTER ROLE metabase PASSWORD :'mb_senha';
+              SELECT 'CREATE DATABASE metabase OWNER metabase' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'metabase') \gexec
+              SELECT 'CREATE ROLE bi_leitor LOGIN' WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'bi_leitor') \gexec
+              ALTER ROLE bi_leitor PASSWORD :'bi_senha';
+              GRANT CONNECT ON DATABASE olist TO bi_leitor;
+              GRANT USAGE ON SCHEMA gold TO bi_leitor;
+              GRANT SELECT ON ALL TABLES IN SCHEMA gold TO bi_leitor;
+              ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA gold GRANT SELECT ON TABLES TO bi_leitor;
+              SQL
+              echo "Metabase: banco e usuários prontos."
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { memory: 256Mi }

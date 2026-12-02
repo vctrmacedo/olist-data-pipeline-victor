@@ -181,3 +181,10 @@ def test_tabelas_sem_filtro_de_data_ignoram_o_parametro(client):
 def test_documentacao_swagger_disponivel(client):
     assert client.get("/docs").status_code == 200
     assert "/pedidos" in client.get("/openapi.json").json()["paths"]
+
+
+def test_mapa_dos_estados_tem_os_27_estados_com_sigla(client):
+    r = client.get("/mapas/brasil-estados.geojson")
+    assert r.status_code == 200 and r.headers["content-type"].startswith("application/geo+json")
+    siglas = sorted(f["properties"]["sigla"] for f in r.json()["features"])
+    assert len(siglas) == 27 and siglas[0] == "AC" and "SP" in siglas and "DF" in siglas

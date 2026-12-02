@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pandas as pd
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse
 
 TAMANHO_PADRAO = 1000
 TAMANHO_MAXIMO = 5000
@@ -142,6 +143,16 @@ def _responder(request: Request, nome: str, pag: Paginacao, periodo: Periodo | N
         "total": len(df),
         "dados": _registros(df.iloc[inicio:inicio + pag.tamanho]),
     }
+
+
+MAPA_ESTADOS = Path(__file__).parent / "mapas" / "brasil-estados.geojson"
+
+
+@app.get("/mapas/brasil-estados.geojson", summary="Contorno dos estados do Brasil (GeoJSON, com a sigla de cada UF)",
+         include_in_schema=False)
+def mapa_estados():
+    """O Metabase busca este mapa para desenhar o faturamento por estado (propriedade `sigla`)."""
+    return FileResponse(MAPA_ESTADOS, media_type="application/geo+json")
 
 
 @app.get("/saude", summary="Verifica se a API está pronta")
