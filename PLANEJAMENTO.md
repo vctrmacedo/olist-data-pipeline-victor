@@ -139,7 +139,7 @@ flowchart LR
 Há **um único ambiente: o cluster kind**, sem Docker Compose. Assim não existe diferença entre o que se desenvolve e o que se entrega.
 
 - **Um único comando** cria o cluster e sobe tudo. Pode ser repetido sem quebrar o que já existe.
-- **Pré-requisitos:** Docker (Docker Desktop no Windows), kind, kubectl e Helm. A memória do Docker fica dinâmica, sem reserva fixa (hoje o Docker enxerga cerca de 5,7 GB numa máquina de 12 GB). Definir limites de memória por serviço e rever se faltar.
+- **Pré-requisitos:** Docker (Docker Desktop no Windows), kind, kubectl e Helm. A memória do Docker fica dinâmica, sem reserva fixa (hoje o Docker enxerga cerca de 5,7 GB numa máquina de 12 GB). A memória dos pods é **adaptativa**: cada serviço pede pouco (`requests`, o que o cluster reserva) e pode crescer até um teto maior (`limits`), em vez de reservar o máximo. A API pede 512 MiB e chega a 1 GiB (medido: cerca de 520 MiB em uso, com os CSVs carregados). Os executores do Spark seguem o mesmo padrão. Rever os valores na prática.
 - **Versões fixadas:** imagem do cluster, charts, imagens e bibliotecas.
 - **Segredos** gerados na subida. Nenhuma senha vai para o GitHub.
 - **Testes** das transformações com pytest e Spark local, sem precisar do cluster.
@@ -166,7 +166,7 @@ CREATE TABLE config_pipeline (
 INSERT INTO config_pipeline (pipeline, config_yaml) VALUES ('olist', '
 origem:
   schema: raw
-  tabelas: [pedidos, itens, pagamentos, avaliacoes, clientes, vendedores, produtos, categorias]
+  tabelas: [pedidos, itens, pagamentos, avaliacoes, clientes, vendedores, produtos, categorias, geolocalizacao]
 periodo:
   data_inicio: 2017-01-01
   data_fim: 2018-08-31
@@ -266,19 +266,45 @@ Bom material para mostrar no portfólio. **Confirme cada um na exploração dos 
 - **Datas faltando:** pedidos sem data de entrega (cancelados, extraviados ou com status inconsistente).
 - **Cliente duplicado:** `customer_id` muda a cada pedido. O cliente real é o `customer_unique_id`.
 
+#### Confirmado na exploração (`notebooks/01_exploracao.ipynb`)
+
+| Tema | Resultado |
+|---|---|
+| Colunas | Todas as tabelas batem com o MD, na mesma ordem |
+| Chaves naturais | Valem para as 8 tabelas com chave. A `geolocalizacao` não tem chave (999 mil das 1 milhão de linhas repetem o CEP) |
+| Avaliações | 789 `review_id` aparecem em mais de um pedido (1.603 linhas); 547 pedidos têm 2 ou 3 avaliações, sem empate na data de resposta; 768 pedidos não têm avaliação |
+| Pedidos sem itens | 775: 603 `unavailable`, 164 `canceled` e 8 em outros status. Todos têm pagamento. O único pedido do conjunto sem pagamento é um `delivered` que tem itens |
+| Valor pago x itens + frete | Bate (±R$ 0,01) em 99,7% dos pedidos; vale como fonte do valor para pedidos sem itens |
+| Datas | 1.359 pedidos postados antes da aprovação, 23 entregues antes de postados, 8 `delivered` sem data de entrega e 6 com data de entrega e status diferente de `delivered`. Nenhuma data é inválida |
+| Vários vendedores ou categorias | 1.278 pedidos com mais de um vendedor e 727 com mais de uma categoria |
+| Produtos | 610 sem categoria (1.603 itens vendidos) e 2 categorias sem tradução (`pc_gamer`, `portateis_cozinha_e_preparadores_de_alimentos`) |
+| CEP | 24% dos CEPs de clientes começam com 0, então o texto é obrigatório |
+| Geolocalização | 262 mil linhas 100% repetidas, 2.037 cidades com grafia variável, 42 coordenadas fora do Brasil e 157 CEPs de clientes sem geolocalização |
+| Período | De 2016-09 a 2018-10. Em 2016 há só 3 meses com pedidos (set e dez quase vazios, out com 324) e nenhum em novembro; 2018-09 e 2018-10 somam só 20 pedidos. O pico é a Black Friday (2017-11-24, 1.176 pedidos). O `periodo` do YAML (`data_inicio: 2017-01-01` e `data_fim: 2018-08-31`) descarta o ruído de 2016 e os 20 pedidos de 2018-09 e 2018-10 |
+| Memória da API | Os CSVs carregados como texto ocupam cerca de 300 MB no processo (o `memory_usage` do pandas mostra 535 MB porque conta cada texto repetido várias vezes). O container da API usa cerca de 520 MiB medidos. Ver a decisão de memória adaptativa na seção 3 |
+
+**Decisões tomadas a partir da exploração:**
+
+- **Geolocalização:** a Silver gera **uma linha por CEP**. Descartam-se as coordenadas fora do Brasil (latitude entre -34 e 6 e longitude entre -74 e -34); depois, `lat` e `lng` são a **mediana** do CEP, que resiste a pontos fora do lugar. Cidade e estado são a **grafia mais frequente** do CEP, comparada sem acento nem caixa, e a cidade é gravada também normalizada (`cidade_norm`) para cruzar com outras tabelas. CEP sem nenhuma coordenada válida fica sem `lat` e `lng`, mas permanece na tabela.
+- **Datas incoerentes:** não se descarta nada. A Silver marca o pedido com `data_incoerente` (sim/não) e `motivo_data` (por exemplo, "postado antes da aprovação" ou "entregue antes de postado"). A conferência de qualidade apenas **conta e reporta** os marcados.
+- **Memória:** adaptativa (ver seção 3).
+
 ### 4.4 MinIO: camadas
 
 | Camada | Caminho | Conteúdo |
 |---|---|---|
 | Bronze | `datalake/bronze/<tabela>/` | Cópia de cada tabela `raw` em Parquet, com `_ingestao_ts` |
-| Silver | `datalake/silver/pedidos/` | Um pedido por linha, já com tipos corretos e: estado do cliente, valor total, frete total, forma de pagamento principal, nota da avaliação, dias de entrega, dias de atraso e `atrasado` (sim/não). Particionado por ano e mês |
+| Silver | `datalake/silver/pedidos/` | Um pedido por linha, já com tipos corretos e: estado do cliente, quantidade de itens, vendedores e categorias (para marcar os pedidos com mais de um), valor dos itens, frete total, valor pago, `valor_total` e sua `origem_valor` (itens ou pagamento), forma de pagamento principal, nota da avaliação, dias de entrega, dias de atraso, `atrasado` (sim/não), `data_incoerente` (sim/não) e `motivo_data`. Particionado por ano e mês |
 | Silver | `datalake/silver/itens/` | Um item por linha, com categoria (pt/en), vendedor e estado do vendedor |
 | Silver | `datalake/silver/pagamentos/` | Um pagamento por linha (pedido + sequência), com forma, parcelas e valor |
+| Silver | `datalake/silver/avaliacoes/` | Todas as avaliações (nada se perde), com `eh_ultima_do_pedido` e `conta_na_media`: **a nota que entra nas médias é a `conta_na_media`** (a mais recente de cada pedido, contada uma só vez quando o mesmo `review_id` aparece em vários pedidos) |
 | Silver | `datalake/silver/clientes/`, `vendedores/`, `produtos/` | Dimensões limpas e sem duplicatas |
+| Silver | `datalake/silver/geolocalizacao/` | Um CEP por linha: mediana de `lat`/`lng` (sem coordenadas fora do Brasil), cidade e estado mais frequentes e `cidade_norm` |
 | Gold | `datalake/gold/vendas_diaria/` | Faturamento e pedidos por dia (para ver a Black Friday de 24/11/2017) |
 | Gold | `datalake/gold/fato_itens/` | Tabela fato: um item por linha, com pedido, data, estado, categoria, vendedor, preço e frete |
 | Gold | `datalake/gold/vendas_mensal/` | Faturamento, pedidos e ticket médio por mês e estado |
 | Gold | `datalake/gold/vendas_categoria/` | Faturamento, pedidos e ticket médio por mês e categoria |
+| Gold | `datalake/gold/perdas/` | Receita perdida por mês, estado do cliente e motivo (cancelamento ou indisponibilidade) |
 | Gold | `datalake/gold/logistica_vendedor/` | % de atraso e prazo de postagem por vendedor e mês |
 | Gold | `datalake/gold/logistica_estado/` | Prazo real vs prometido, % de atraso e peso do frete, por estado e mês |
 | Gold | `datalake/gold/satisfacao/` | Nota média por categoria, vendedor e faixa de atraso |
@@ -293,7 +319,7 @@ Bom material para mostrar no portfólio. **Confirme cada um na exploração dos 
 
 ### 4.5 Postgres: schema `gold` (para o BI)
 
-As mesmas tabelas Gold do MinIO são gravadas também em `gold.fato_itens`, `gold.vendas_diaria`, `gold.vendas_mensal`, `gold.vendas_categoria`, `gold.logistica_estado`, `gold.logistica_vendedor`, `gold.satisfacao`, `gold.pagamentos` e `gold.ranking_vendedores`. O Metabase se conecta aqui.
+As mesmas tabelas Gold do MinIO são gravadas também em `gold.fato_itens`, `gold.vendas_diaria`, `gold.vendas_mensal`, `gold.vendas_categoria`, `gold.perdas`, `gold.logistica_estado`, `gold.logistica_vendedor`, `gold.satisfacao`, `gold.pagamentos` e `gold.ranking_vendedores`. O Metabase se conecta aqui.
 
 ### 4.6 Painel no Metabase
 
@@ -367,7 +393,7 @@ pipeline-olist/
 ├── tests/                    # pytest e amostra pequena de dados
 ├── .github/workflows/ci.yml  # testes e pipeline num kind
 └── notebooks/
-    └── exploracao.ipynb      # primeira olhada nos dados
+    └── 01_exploracao.ipynb   # primeira olhada nos dados
 ```
 
 ---
@@ -378,72 +404,98 @@ pipeline-olist/
 - [x] Criar o repositório no GitHub
 - [x] Instalar Docker Desktop, kind, kubectl, Helm, Python 3.11+, VS Code e DBeaver
 - [x] Definir a memória do Docker (decisão: dinâmica)
-- [ ] Criar conta no Kaggle e baixar o conjunto da Olist para `api/dados/`
-- [ ] Explorar os CSVs num notebook: tamanho, colunas, nulos e duplicatas
+- [x] Criar conta no Kaggle e baixar o conjunto da Olist para `api/dados/`
+- [x] Explorar os CSVs num notebook: tamanho, colunas, nulos e duplicatas (`notebooks/01_exploracao.ipynb`)
 
 ### Fase 1: Infraestrutura (cluster kind)
-- [ ] `kind-config.yaml` com a versão do cluster fixada, as portas expostas e a pasta dos CSVs montada
-- [ ] Gerar os Secrets na subida (Postgres e MinIO)
-- [ ] Instalar o Postgres com Helm
-- [ ] Instalar o MinIO com Helm e criar o bucket `datalake` automaticamente
-- [ ] Rodar os scripts SQL automaticamente, de forma que possam ser repetidos
-- [ ] Criar os scripts de subir (com verificação dos pré-requisitos) e derrubar
-- [ ] Conectar no Postgres pelo DBeaver e no MinIO pelo navegador
-- [ ] Apagar o cluster e subir de novo, para validar o *plug and play*
+- [x] `kind-config.yaml` com a versão do cluster fixada, as portas expostas e a pasta dos CSVs montada
+- [x] Gerar os Secrets na subida (Postgres e MinIO)
+- [x] Instalar o Postgres com Helm
+- [x] Instalar o MinIO com Helm e criar o bucket `datalake` automaticamente
+- [x] Rodar os scripts SQL automaticamente, de forma que possam ser repetidos
+- [x] Criar os scripts de subir (com verificação dos pré-requisitos) e derrubar (`scripts/subir.*`, `derrubar.*` e `credenciais.*`)
+- [x] Conectar no Postgres pelo DBeaver e no MinIO pelo navegador
+- [x] Apagar o cluster e subir de novo, para validar o *plug and play* (testado com `.ps1` e `.sh`; recriar do zero leva cerca de 5 minutos, quase tudo download de imagens)
 
 ### Fase 2: API Olist (FastAPI)
-- [ ] `api/main.py` com os 9 endpoints, paginação e filtro de data em pedidos, itens, pagamentos e avaliações
-- [ ] Criar a imagem e carregá-la no cluster (`kind load docker-image`)
-- [ ] Criar o Deployment e o Service
-- [ ] Testar pelo Swagger (`http://localhost:8000/docs`) e com pytest
+- [x] `api/main.py` com os 9 endpoints, paginação e filtro de data em pedidos, itens, pagamentos e avaliações
+- [x] Criar a imagem e carregá-la no cluster (`kind load docker-image`); a tag é um hash do código, então só reconstrói quando algo muda
+- [x] Criar o Deployment e o Service (`k8s/base/api/`), com usuário sem privilégios e sistema de arquivos somente leitura
+- [x] Testar pelo Swagger (`http://localhost:8000/docs`) e com pytest (22 testes em `tests/test_api.py`; conferido também com os dados reais: paginação completa sem repetir linhas e filtro de data igual ao CSV)
 
 ### Fase 3: Coleta (API → Postgres)
-- [ ] `coletar.py`: percorre todas as páginas de cada endpoint e grava no schema `raw`
-- [ ] Carga com `COPY` + upsert e registro na `controle_coleta`
-- [ ] Rodar a coleta duas vezes e confirmar que nada duplica
-- [ ] Tratar erros: repetir a chamada se falhar e registrar quantas linhas vieram
-- [ ] Rodar a coleta como um Job no cluster
-- [ ] Conferir no DBeaver se as contagens batem com a tabela da seção 2.1
+- [x] `coletar.py`: percorre todas as páginas de cada endpoint e grava no schema `raw` (`coleta/coletar.py`)
+- [x] Carga com `COPY` + upsert e registro na `controle_coleta` (uma transação por tabela; só atualiza a linha se o `row_hash` mudou)
+- [x] Rodar a coleta duas vezes e confirmar que nada duplica (2ª execução: `novas=0 atualizadas=0` nas 8 tabelas com chave; `raw_id` e `coletado_em` intactos; a geolocalização, sem chave, é apagada e recarregada)
+- [x] Tratar erros: repetir a chamada se falhar (5 tentativas, espera de 1 a 8 s) e registrar quantas linhas vieram, ou o erro, em `controle_coleta`
+- [x] Rodar a coleta como um Job no cluster (`scripts/coletar.*`; roda no fim do `subir.*`, exceto com `-SemColeta`). Aceita `--tabelas`, `--data-inicio` e `--data-fim` para coletar um dia
+- [x] Conferir se as contagens batem com a tabela da seção 2.1 (conferido linha a linha com os CSVs: as 9 tabelas, 1,5 milhão de linhas, são idênticas). Você pode olhar também no DBeaver: `select tabela, status, linhas, mensagem from controle_coleta`
 
 ### Fase 4: Spark Operator e Bronze
-- [ ] Instalar o Spark Operator com Helm
-- [ ] Criar a imagem do Spark com o driver JDBC do Postgres e os JARs `hadoop-aws` (mesma versão do Hadoop do Spark)
-- [ ] Configurar o pytest com Spark local (exige Java)
-- [ ] `config.py` lê o YAML da `config_pipeline` e as credenciais das variáveis de ambiente (vindas do Secret)
-- [ ] `bronze.py` lê cada tabela `raw` do Postgres (JDBC) e grava Parquet no MinIO
-- [ ] Adicionar a coluna `_ingestao_ts`
-- [ ] Declarar o job como `SparkApplication`
+- [x] Instalar o Spark Operator com Helm (chart 2.6.0, sem o webhook; instalado pelo `subir.*`)
+- [x] Criar a imagem do Spark com o driver JDBC do Postgres e os JARs `hadoop-aws` (Spark 3.5.10 com Java 17, Hadoop 3.3.4, `hadoop-aws` 3.3.4, SDK AWS 1.12.262 e driver Postgres 42.7.15; os JARs são baixados do Maven Central com conferência do SHA-1)
+- [x] Configurar o pytest com Spark local: roda **dentro da imagem** (`.\scripts\spark.ps1 -Acao testar`), então não precisa de Java no Windows. 19 testes, incluindo leitura do Postgres e escrita no MinIO
+- [x] `config.py` lê o YAML da `config_pipeline` e as credenciais das variáveis de ambiente (vindas do Secret)
+- [x] `bronze.py` lê cada tabela `raw` do Postgres (JDBC, em paralelo pelo `raw_id`) e grava Parquet no MinIO
+- [x] Adicionar a coluna `_ingestao_ts`
+- [x] Declarar o job como `SparkApplication` (`k8s/base/spark/bronze.yaml`; roda com `.\scripts\spark.ps1 -Acao rodar -Job bronze`)
+
+**Resultado:** as 9 tabelas (1,5 milhão de linhas) em 148 MiB de Parquet. O job confere, tabela a tabela, que o Parquet tem as mesmas linhas do Postgres. Conferido também linha a linha contra os CSVs originais, com Spark: idêntico (os `\r\n` dentro dos comentários das avaliações são preservados). O processamento das 9 tabelas leva cerca de 75 s, mais a subida dos pods; a primeira execução também carrega a imagem de 1,9 GB no cluster (alguns minutos).
 
 ### Fase 5: Silver
-- [ ] Converter tipos (datas, números)
-- [ ] Tratar os problemas da seção 4.3
-- [ ] Montar `silver/pedidos` com os joins e as métricas de entrega (dias de entrega, atraso)
-- [ ] Montar `silver/itens` com a categoria traduzida e o estado do vendedor
-- [ ] Montar `silver/pagamentos`
-- [ ] Garantir que nenhuma avaliação seja contada em duplicidade
-- [ ] Particionar os pedidos por ano e mês
-- [ ] Testar as transformações com pytest
-- [ ] Declarar o job como `SparkApplication`
+- [x] Converter tipos (datas, números): datas em `timestamp`, valores em `decimal(12,2)`, contagens em inteiro
+- [x] Tratar os problemas da seção 4.3 (nomes `lenght` renomeados, avaliações duplicadas, geolocalização, produtos sem categoria, datas faltando e cliente duplicado)
+- [x] Montar `silver/geolocalizacao` (um CEP por linha, com a mediana das coordenadas): 19.015 CEPs; 5 ficam sem `lat`/`lng` por só terem coordenadas fora do Brasil
+- [x] Montar `silver/pedidos` com os joins e as métricas de entrega (dias de entrega, atraso)
+- [x] Marcar `data_incoerente` e `motivo_data` nos pedidos: 1.396 marcados (1.359 postados antes da aprovação, 23 entregues antes de postados, 8 `delivered` sem data de entrega e 6 com data de entrega e status diferente de `delivered`); nenhum foi descartado
+- [x] Montar `silver/itens` com a categoria traduzida e o estado do vendedor
+- [x] Montar `silver/pagamentos`
+- [x] Garantir que nenhuma avaliação seja contada em duplicidade: `silver/avaliacoes` marca `conta_na_media` (98.095 de 99.224 avaliações). A nota média sobe de 4,0864 (contando todas as linhas) para 4,0887 (contando certo)
+- [x] Particionar os pedidos por ano e mês (25 partições, de 2016-09 a 2018-10)
+- [x] Testar as transformações com pytest (22 testes em `tests/spark/test_silver.py`, com amostras escritas à mão para cada regra)
+- [x] Declarar o job como `SparkApplication` (`k8s/base/spark/silver.yaml`; roda com `.\scripts\spark.ps1 -Acao rodar -Job silver`, cerca de 2 minutos)
+
+**Conferido nos dados reais:** 99.441 pedidos sem repetição; 775 pedidos sem itens usam o valor pago (`origem_valor = pagamento`); 98.673 pedidos com nota e 768 sem; o valor dos itens fecha em R$ 13.591.643,70 entre `itens` e `pedidos`; e `valor_total` coincide com o valor pago em 98.362 de 98.665 pedidos (os mesmos números da exploração).
+
+**Detalhe de `qtd_categorias`:** `sem_categoria` conta como uma categoria. Por isso há 786 pedidos com mais de uma categoria; ignorando `sem_categoria`, são os 727 da exploração.
+
+**Lições desta fase (MinIO):** sobrescrever uma saída que já existe **falhava na segunda execução** com o committer padrão do Hadoop. A solução foi o algoritmo 2 do committer (`mapreduce.fileoutputcommitter.algorithm.version=2`), em `spark/config.py`, com um teste que sobrescreve 3 vezes. Também houve um executor morto por falta de memória (`OOMKilled`) na Silver; a causa era o teto do container (heap + Python), corrigido com `spark.executor.memoryOverhead`.
 
 ### Fase 6: Gold
-- [ ] Função única de filtro de período, lida do YAML
-- [ ] `fato_itens`
-- [ ] `vendas_diaria`
-- [ ] `vendas_mensal` (com e sem frete, frete total e perdas)
-- [ ] `vendas_categoria`
-- [ ] `logistica_estado`
-- [ ] `logistica_vendedor`
-- [ ] `satisfacao`
-- [ ] `pagamentos`
-- [ ] `ranking_vendedores` (window function + curva ABC)
-- [ ] Gravar todas também no Postgres (schema `gold`)
-- [ ] Testar as agregações com pytest
-- [ ] Declarar o job como `SparkApplication`
+- [x] Função única de filtro de período, lida do YAML (`filtrar_periodo` em `spark/gold.py`)
+- [x] `fato_itens`
+- [x] `vendas_diaria`
+- [x] `vendas_mensal` (com e sem frete, frete total e perdas)
+- [x] `vendas_categoria`
+- [x] `perdas` (tabela a mais: perda por mês, estado e motivo, para o gráfico de receita perdida)
+- [x] `logistica_estado`
+- [x] `logistica_vendedor`
+- [x] `satisfacao`
+- [x] `pagamentos`
+- [x] `ranking_vendedores` (window function + curva ABC)
+- [x] Gravar todas também no Postgres (schema `gold`)
+- [x] Testar as agregações com pytest (`tests/spark/test_gold.py`, 30 testes; a suíte do Spark tem 71)
+- [x] Declarar o job como `SparkApplication` (`k8s/base/spark/gold.yaml`; roda com `.\scripts\spark.ps1 -Acao rodar -Job gold`, cerca de 1,5 minuto)
+
+**Regras aplicadas:**
+
+- **Receita** = pedidos que não são `canceled` nem `unavailable`. Os itens desses dois status ficam na `fato_itens` com `conta_receita = falso` e entram só em `perdas`.
+- **Perdas** usam o `valor_total` da Silver (itens + frete, ou o valor pago quando o pedido não tem itens). O motivo é o próprio status, pois o conjunto não traz a causa.
+- **Ticket médio** = faturamento com frete / pedidos (há também `ticket_medio_sem_frete`).
+- **Logística** usa só pedidos `delivered` com data de entrega e **sem `data_incoerente`**. Os 1.396 marcados distorceriam os prazos.
+- **Postagem do vendedor:** o atraso do pedido e a data de postagem são atribuídos a cada vendedor do pedido; o prazo é o maior `data_limite_postagem` dos itens dele.
+- **Satisfação** (formato longo: `dimensao` = categoria, vendedor ou faixa_atraso): só a avaliação `conta_na_media`; a nota conta uma vez por categoria e por vendedor do pedido. Traz `soma_notas` e `qtd_avaliacoes` para o BI recalcular a média ao somar meses.
+- **Curva ABC:** vendedor é A enquanto o faturamento acumulado *antes* dele é menor que 80% do total, B até 95%, C depois (assim quem cruza o limite fica na classe de cima).
+- **Contagem de pedidos não soma** entre categorias, vendedores ou formas de pagamento.
+- No Postgres, a carga usa `TRUNCATE` e recarrega (a tabela e o que o BI configurou sobre ela permanecem).
+
+**Conferido nos dados reais** (SQL independente sobre `raw`, sem usar o código da Gold): faturamento sem frete R$ 13.449.529,68 e frete R$ 2.234.177,06 idênticos; 97.905 pedidos com receita idênticos; perda por indisponibilidade R$ 124.221,54 idêntica. A perda por cancelamento difere em R$ 32,01 (0,02%) porque a Gold usa itens + frete e a conferência usou o valor pago, e os dois divergem em 0,3% dos pedidos. Período: 99.092 pedidos dentro e 349 fora (só na Silver). Black Friday: 2017-11-24 com 1.166 pedidos com receita (1.176 contando cancelados). Atraso geral 6,86%. Curva ABC: 537 vendedores A (80% do faturamento), 750 B, 1.742 C. Notas: 4,158 por faixa de atraso, 4,099 por categoria, 4,091 por vendedor (as bases diferem de propósito: pedidos entregues, e pedidos com vários vendedores contam em cada um).
 
 ### Fase 7: Qualidade
 - [ ] Nenhum `order_id` nulo ou duplicado na `silver/pedidos`
 - [ ] Notas sempre entre 1 e 5 (limites vindos do YAML)
 - [ ] Nenhum preço ou frete negativo
+- [ ] Reportar (sem parar o pipeline) quantos pedidos têm `data_incoerente`
 - [ ] Faturamento da Gold igual à soma dos itens da Silver
 - [ ] Pipeline para com erro se alguma regra falhar
 - [ ] O script de subida roda Bronze, Silver e Gold em sequência, esperando cada job terminar
@@ -482,7 +534,7 @@ pipeline-olist/
 | Tipos na camada `raw` | Tudo `TEXT` / já tipado | `TEXT` (fiel ao "como veio") |
 | Datas dos pedidos | Manter 2016–2018 / a API soma alguns anos para parecerem recentes | Manter 2016–2018 |
 | Tamanho da página da API | 500 / 1.000 / 5.000 linhas | 1.000 |
-| Coletar a geolocalização? | Sim (mapa mais preciso) / não (usar só o estado) | Começar sem |
+| Coletar a geolocalização? | Sim (mapa mais preciso) / não (usar só o estado) | **Sim** (mudou: a Silver passou a ter `silver/geolocalizacao`, um CEP por linha). A coleta leva cerca de 40 s para 1 milhão de linhas |
 | Kubernetes local | kind / Docker Desktop / k3d / minikube | kind (Kubernetes oficial, sobre o Docker) |
 | Ambiente | Docker Compose + Kubernetes / só Kubernetes | Só o kind |
 | Postgres e MinIO no k8s? | Dentro do cluster / fora | Dentro do cluster |
@@ -490,7 +542,16 @@ pipeline-olist/
 | Execução do Spark | `spark-submit` / Spark Operator | Spark Operator |
 | Como o Spark recebe as credenciais | Secret como variável de ambiente / arquivo montado | Variável de ambiente (mais simples) |
 | Ferramenta de BI | Metabase / Superset / Power BI | Metabase |
-| Quais charts do Helm usar | Verificar manutenção e disponibilidade das imagens antes de fixar | |
+| Chart do Postgres | Bitnami / CloudPirates / manifesto próprio | **CloudPirates `postgres` 0.22.1**, com a imagem oficial `postgres:18.7` (o Bitnami restringiu as imagens gratuitas) |
+| Armazenamento S3 | MinIO oficial / fork `pgsty/minio` / RustFS / SeaweedFS | **Fork `pgsty/minio` (`RELEASE.2026-08-04`)** com o chart oficial `minio/minio` 5.4.0 (as imagens oficiais do MinIO foram removidas do Docker Hub e do quay.io). Mesma API e mesmos comandos; se o fork ficar sem manutenção, a alternativa é o RustFS (Apache 2.0), trocando só `helm/minio-values.yaml` |
+| Memória dos pods | Reserva fixa / adaptativa | Adaptativa: `requests` baixos e `limits` altos |
+| Versão do Spark | 3.5.10 (Java 17) / 4.x | **3.5.10**: Hadoop 3.3.4 com o SDK AWS 1.x, a combinação mais testada com S3 de terceiros. O Spark 4 usa o SDK v2, com problemas conhecidos com MinIO. Atualizar fica como extra |
+| Testes do Spark | Java no Windows / dentro da imagem do Spark | Dentro da imagem (o Java local é o 8, e o Spark em Windows pede `winutils`) |
+| Committer do Spark no MinIO | Padrão (algoritmo 1) / algoritmo 2 | **Algoritmo 2**: o padrão falha ao sobrescrever uma saída existente (`No such file ... _temporary/0/task_...`); com o 2, três sobrescritas seguidas passam. Contrapartida: o commit não é atômico, o que não importa aqui porque cada job refaz a saída inteira |
+| Avaliações na Silver | Descartar as repetidas / marcar | Marcar: `silver/avaliacoes` guarda todas e a Gold usa `conta_na_media` |
+| Operator sem webhook | Com / sem | Sem: os Secrets chegam por `spark.kubernetes.driver.secretKeyRef.*`, sem certificados para gerenciar |
+| Geolocalização na Silver | Manter tudo / um CEP por linha | Um CEP por linha, com a mediana das coordenadas |
+| Datas incoerentes | Descartar / marcar | Marcar (`data_incoerente` e `motivo_data`) |
 | Como outra máquina obtém os CSVs | Download manual do Kaggle / script baixa de um Release do GitHub | Release do GitHub |
 | Como recriar os painéis | Script na API do Metabase / restaurar o banco do Metabase | Script |
 | Grão da Gold | Uma tabela única / fato por item + agregadas | Fato por item + agregadas |
