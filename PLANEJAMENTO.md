@@ -98,7 +98,7 @@ Formato da resposta (igual para todos os endpoints):
 - Os dados são ordenados pela chave, para a paginação ser estável.
 - O filtro `data_inicio` / `data_fim` permite coletar **dia a dia**, simulando uma carga incremental. Em itens, pagamentos e avaliações, ele usa a data de compra do pedido.
 - A API roda no cluster kind, como um Deployment, lendo os CSVs de uma pasta montada no cluster.
-- Os CSVs **não** vão para o código no GitHub (estão no `.gitignore`). O script de subida os baixa de um Release do repositório, publicado com crédito à Olist e sob a mesma licença.
+- Os CSVs **vão para o repositório** (`api/dados/`, marcados `-text` no `.gitattributes`), com crédito à Olist e sob a mesma licença (CC BY-NC-SA 4.0). Quem clona já tem os dados.
 
 ---
 
@@ -331,7 +331,7 @@ As mesmas tabelas Gold do MinIO são gravadas também em `gold.fato_itens`, `gol
 | **Pagamentos** | Participação por forma de pagamento (barras), parcelas por faixa de valor (barras) |
 | **Vendedores** | Ranking de vendedores (tabela), curva ABC (barras + linha acumulada) |
 
-O mapa por estado usa um **GeoJSON** do Brasil com a sigla de cada UF, para cruzar com `customer_state`. A conexão, o mapa e os painéis são recriados por script (cadastro automático do mapa a confirmar na implementação).
+O mapa por estado usa um **GeoJSON** do Brasil com a sigla de cada UF, para cruzar com `customer_state`. A conexão e os painéis são recriados por script e o mapa é cadastrado pelo Helm (ver Fase 8, porque a API do Metabase recusa endereços internos).
 
 ### 4.7 Regras de negócio: faturamento
 
@@ -391,7 +391,6 @@ pipeline-olist/
 │   ├── Dockerfile
 │   └── requirements.txt
 ├── tests/                    # pytest e amostra pequena de dados
-├── .github/workflows/ci.yml  # testes e pipeline num kind
 └── notebooks/
     └── 01_exploracao.ipynb   # primeira olhada nos dados
 ```
@@ -492,38 +491,87 @@ pipeline-olist/
 **Conferido nos dados reais** (SQL independente sobre `raw`, sem usar o código da Gold): faturamento sem frete R$ 13.449.529,68 e frete R$ 2.234.177,06 idênticos; 97.905 pedidos com receita idênticos; perda por indisponibilidade R$ 124.221,54 idêntica. A perda por cancelamento difere em R$ 32,01 (0,02%) porque a Gold usa itens + frete e a conferência usou o valor pago, e os dois divergem em 0,3% dos pedidos. Período: 99.092 pedidos dentro e 349 fora (só na Silver). Black Friday: 2017-11-24 com 1.166 pedidos com receita (1.176 contando cancelados). Atraso geral 6,86%. Curva ABC: 537 vendedores A (80% do faturamento), 750 B, 1.742 C. Notas: 4,158 por faixa de atraso, 4,099 por categoria, 4,091 por vendedor (as bases diferem de propósito: pedidos entregues, e pedidos com vários vendedores contam em cada um).
 
 ### Fase 7: Qualidade
-- [ ] Nenhum `order_id` nulo ou duplicado na `silver/pedidos`
-- [ ] Notas sempre entre 1 e 5 (limites vindos do YAML)
-- [ ] Nenhum preço ou frete negativo
-- [ ] Reportar (sem parar o pipeline) quantos pedidos têm `data_incoerente`
-- [ ] Faturamento da Gold igual à soma dos itens da Silver
-- [ ] Pipeline para com erro se alguma regra falhar
-- [ ] O script de subida roda Bronze, Silver e Gold em sequência, esperando cada job terminar
+- [x] Nenhum `order_id` nulo ou duplicado na `silver/pedidos`
+- [x] Notas sempre entre 1 e 5 (limites vindos do YAML: `qualidade.nota_minima` e `nota_maxima`)
+- [x] Nenhum preço ou frete negativo (nem nulo; o mesmo vale para o valor dos pagamentos)
+- [x] Reportar (sem parar o pipeline) quantos pedidos têm `data_incoerente` (e também pedidos sem valor e itens sem categoria)
+- [x] Faturamento da Gold igual à soma dos itens da Silver (mensal, diária, por categoria e ranking, com o mesmo filtro de período da Gold)
+- [x] Pipeline para com erro se alguma regra falhar
+- [x] O script de subida roda Bronze, Silver e Gold em sequência, esperando cada job terminar (`spark.* rodar todos`, chamado no fim do `subir.*`)
+- [x] `scripts/spark.sh`, o espelho do `spark.ps1` (fecha a pendência de Linux e macOS)
+
+**Como funciona:** `spark/qualidade.py` roda em duas etapas, cada uma como um `SparkApplication` (`qualidade-silver` e `qualidade-gold`). Cada regra é uma função que recebe DataFrames e devolve um resultado (nome, passou, detalhe, grave), então é testada com amostras pequenas (`tests/spark/test_qualidade.py`, 14 testes, cada regra com um caso que passa e um que falha). Se uma regra **grave** falha, o job termina com erro, o `SparkApplication` fica `FAILED` e o `spark.*` interrompe o pipeline. Os **avisos** só aparecem no relatório.
+
+**Ordem do pipeline:** `bronze` → `silver` → `qualidade-silver` → `gold` → `qualidade-gold`. A qualidade da Silver roda **antes** da Gold: dado ruim não chega ao Postgres nem ao BI.
+
+| Etapa | Regras (graves) |
+|---|---|
+| `qualidade-silver` | `order_id` preenchido e único; nota entre o mínimo e o máximo do YAML; preço, frete e valor pago nem nulos nem negativos; todo item, pagamento e avaliação pertence a um pedido que existe |
+| `qualidade-gold` | `fato_itens` = itens da Silver no período; `vendas_mensal`, `vendas_diaria`, `vendas_categoria` e `ranking_vendedores` = receita dos itens da Silver; `perdas` = valor dos pedidos cancelados e indisponíveis; `fato_itens` só tem pedidos do período; `satisfacao` com média dentro dos limites |
+
+**Pipeline completo:** `./scripts/spark.sh rodar todos` (rodado no Git Bash, o que também valida o `spark.sh`) executou os cinco jobs em sequência, com saída 0, em cerca de 12 minutos com a imagem já carregada no cluster.
+
+**Verificado de verdade:** nos dados reais, as 8 regras da Silver e as 8 da Gold passam (avisos: 1.396 pedidos com data incoerente, 1,40%; 0 pedidos sem valor; 1.603 itens sem categoria). Para provar que a falha **para** o pipeline, baixei temporariamente `nota_maxima` para 4 no YAML: a regra reprovou 57.328 avaliações, o job terminou `FAILED` e o `spark.ps1` abortou. O YAML foi restaurado.
 
 ### Fase 8: BI
-- [ ] Instalar o Metabase com Helm, guardando os dados dele no Postgres
-- [ ] Conectar o Metabase ao Postgres (schema `gold`)
-- [ ] Cadastrar o GeoJSON dos estados do Brasil
-- [ ] Montar as 5 abas da seção 4.6
-- [ ] Recriar a conexão e os painéis automaticamente na subida
+- [x] Instalar o Metabase com Helm, guardando os dados dele no Postgres (chart `pmint93/metabase` 2.27.8, imagem `metabase/metabase:v0.61.21.2`; banco `metabase` e usuário `metabase` próprios)
+- [x] Conectar o Metabase ao Postgres (schema `gold`) por um usuário **somente leitura** (`bi_leitor`, com `SELECT` no schema `gold` e nada mais)
+- [x] Cadastrar o GeoJSON dos estados do Brasil (`api/mapas/brasil-estados.geojson`, 27 estados, 119 KB, servido pela API do projeto)
+- [x] Montar as 5 abas da seção 4.6 (19 perguntas em `bi/paineis.py`, painel "Olist: visão geral")
+- [x] Recriar a conexão e os painéis automaticamente na subida (`scripts/metabase.*`, chamado no fim do `subir.*` depois do pipeline; idempotente)
+- [x] Testar (`tests/test_paineis.py`, 30 testes: estrutura, coerência com o Helm e o SQL de cada pergunta rodando na Gold real)
 
-### Fase 9: CI (GitHub Actions)
-- [ ] Rodar o pytest a cada envio de código
-- [ ] Criar uma amostra pequena dos dados para o CI
-- [ ] Subir um kind e rodar o pipeline com a amostra
+**Como funciona:**
+
+- `bi/paineis.py` só tem **dados**: o SQL de cada pergunta, o tipo de gráfico, as abas e a posição de cada gráfico na grade de 24 colunas. `bi/configurar_metabase.py` (só biblioteca padrão do Python) lê isso e usa a API do Metabase: cria o administrador no primeiro acesso, a conexão com a Gold, a coleção "Olist", as perguntas e o painel com as abas. Tudo é procurado **pelo nome** e atualizado, então rodar de novo não duplica nada.
+- No cluster ele roda como o Job `metabase-setup` (imagem `python:3.12.16-slim-bookworm` com os dois arquivos num ConfigMap), pelo `scripts/metabase.ps1` ou `.sh`.
+- Ordem na subida: o Metabase é instalado e configurado **depois** do pipeline do Spark (por memória, ver abaixo) e a configuração só roda quando as tabelas da Gold já existem, pois o Metabase só enxerga o que existe. Com `-SemColeta` ou `-SemPipeline` o Metabase é instalado, mas a configuração dos painéis é pulada, com a instrução de rodar `scripts/metabase.*` depois.
+- Login: `admin@olist.local` e a senha em `.\scripts\credenciais.ps1` (gerada aleatoriamente na subida, como as outras).
+
+**O mapa e a proteção SSRF:** a API do Metabase (`PUT /api/setting/custom-geojson`) **recusa** qualquer endereço interno (`api`, `*.svc.cluster.local`, `127.0.0.1`, `host.docker.internal`) com a mensagem "hosts que fornecem metadados de hospedagem interna são proibidos". Só aceitava uma URL pública (por exemplo o `raw.githubusercontent.com` deste repositório), o que amarraria o painel à internet e ao repositório. A saída foi cadastrar o mapa pela variável de ambiente `MB_CUSTOM_GEOJSON` no `helm/metabase-values.yaml`, que o Metabase aceita sem essa validação: o Metabase baixou os 27 estados de `http://api:8000/mapas/brasil-estados.geojson`, dentro do cluster, sem internet. Um teste garante que o Helm e `bi/paineis.py` concordam. O arquivo vem do repositório `codeforamerica/click_that_hood` (malha dos estados do IBGE) e foi simplificado por `bi/simplificar_mapa.py` (de 3,4 MB e 85 mil pontos para 119 KB e 6,7 mil pontos).
+
+**Conferido de verdade:** executei o script duas vezes (continua 19 perguntas e 1 painel) e rodei cada pergunta pela API do Metabase: as 19 devolveram dados, com os mesmos números da Gold (por exemplo R$ 2.234.177,06 de frete, 97.905 pedidos, 537 vendedores na classe A). O painel tem as 5 abas e 19 gráficos posicionados.
+
+**Memória (medida):** o Metabase usa cerca de 1,2 GiB (heap de 768 MB com `-Xmx`, mais a memória fora do heap; teto do contêiner em 1,5 GiB). Rodei o pipeline inteiro do Spark **com o Metabase já ligado** e amostrei o nó do kind a cada 8 s: pico de **4,97 GiB de 5,65 GiB (88%)**, sem reinício nem `OOMKilled`. Passou, mas apertado para quem tem menos memória no Docker Desktop. Por isso a subida instala o Metabase **depois** do pipeline: o pico do Spark sozinho fica em torno de 3,7 GiB. Quem tiver menos de 6 GiB para o Docker deve usar `-SemPipeline` e rodar o pipeline antes de configurar o Metabase.
+
+### Fase 9: CI (GitHub Actions): **descartada**
+Decisão do autor: o projeto é para rodar **localmente** (clonar o repositório e rodar `subir`), então não há integração contínua. Os testes rodam à mão: `pytest` no computador (API, coleta, painéis) e `.\scripts\spark.ps1 -Acao testar` dentro da imagem do Spark.
 
 ### Fase 10: Vitrine
-- [ ] README com o problema de negócio, o diagrama da arquitetura, como rodar e os principais achados
+- [x] README com o problema de negócio, o diagrama da arquitetura, como rodar e os principais achados
 - [ ] Prints do painel do Metabase
-- [ ] Citar a Olist (licença CC BY-NC-SA 4.0)
-- [ ] Publicar o Release com os CSVs e fazer o script de subida baixá-los
+- [x] Citar a Olist (licença CC BY-NC-SA 4.0)
+- [x] ~~Publicar o Release com os CSVs~~ **Mudou:** os CSVs entram direto no repositório (`api/dados/`, 121 MB, o maior arquivo tem 58 MB), marcados como `-text` no `.gitattributes` para o Git não converter o fim de linha (os comentários das avaliações têm `
+` dentro do texto). Quem clona já tem os dados, sem download
 
 ### Fase 11: Extras (depois que tudo funcionar)
 - [ ] Carga incremental: coletar pedidos dia a dia usando o filtro de data da API
 - [ ] Gerar pedidos novos com Faker (`pt_BR`) no mesmo formato, para a empresa "continuar vendendo"
 - [ ] Trocar Parquet por Delta Lake (para usar `MERGE`)
-- [ ] Orquestrar com Airflow
+- [x] Orquestrar com Airflow (scheduler do pipeline; detalhes abaixo)
 - [ ] Análise dos comentários das avaliações (palavras mais comuns nas notas baixas)
+
+#### Airflow: o scheduler do pipeline
+
+Decisão do autor: o Airflow roda **dentro do kind** (local, sem conta em nuvem), no mesmo espírito do restante: clonar e rodar. O Cloud Composer (Airflow gerenciado do Google) foi descartado porque exige conta e cobrança no Google Cloud e só enxerga serviços na nuvem, enquanto o Postgres, o MinIO e o Spark deste projeto rodam no computador.
+
+- **Instalação:** chart oficial `apache-airflow/airflow` 1.22.0 (Airflow 3.2.2), com `LocalExecutor` (as tarefas rodam no próprio scheduler, sem Celery nem Redis), sem triggerer, flower, statsd e pgbouncer. O histórico fica no Postgres do projeto (banco e usuário `airflow`). Login `admin`, senha aleatória em `.\scripts\credenciais.ps1`, interface em http://127.0.0.1:8080. `scripts/airflow.*` faz tudo e é repetível; o `subir.*` o chama no fim (`-SemAirflow` pula).
+- **DAG `olist_pipeline`** (`airflow/dags/`): pausar o Metabase → coletar → bronze → silver → qualidade-silver → gold → qualidade-gold → religar o Metabase (teardown). Agenda `0 3 * * *` (São Paulo), `catchup=False`, `max_active_runs=1`, uma nova tentativa após 2 minutos. **Nasce pausado**; o "Trigger" aceita `tabelas`, `data_inicio`, `data_fim` e `pausar_metabase`.
+- **Como as etapas rodam:** `airflow/dags/olist_k8s.py` cria o SparkApplication (ou o Job de coleta) pela API do Kubernetes, espera o fim, mostra o log do driver sem o ruído do log4j e falha a tarefa se o job falhar. Reaproveita os **mesmos manifestos** de `k8s/base` (montados por ConfigMap) e a tag da imagem do ConfigMap `imagens`, escrito por `spark.*` e `coletar.*` quando constroem as imagens. O RBAC (`k8s/base/airflow/rbac.yaml`) só permite o necessário: SparkApplications, Jobs, pods e log, o ConfigMap `imagens` e escalar o Deployment `metabase`.
+- **Testes:** `tests/test_airflow.py` (23): manifestos, espera, filtro de log, RBAC mínimo, estrutura do DAG, e `rodar_spark` e `escalar_metabase` com um Kubernetes de mentira.
+- **Verificado:** o primeiro "despausar" já disparou a execução agendada, que terminou com sucesso (18 min). Depois, uma execução manual com o ciclo completo (Metabase desligado e religado) terminou com **as 8 tarefas em `success`**; o pico de memória do nó foi **4,94 GiB de 5,65** (Metabase desligado). Login pela API do Airflow e DAG com a agenda correta conferidos.
+
+**Lições do Airflow (cada uma custou uma tentativa):**
+
+1. **Pasta de DAG montada de ConfigMap** faz o Airflow acusar "Detected recursive loop" (os links `..data` do ConfigMap parecem um laço). Cada arquivo do DAG é montado com `subPath`; como `subPath` não se atualiza sozinho, o hash do DAG vai numa anotação dos pods (`dags-hash`) e eles reiniciam quando o DAG muda.
+2. **Jobs de migração e de criação do usuário** do chart são imutáveis se não forem *hooks*: `helm upgrade` falhava. Com os hooks padrão (apagados após o sucesso), repetir a instalação funciona.
+3. **Corrida ao reexecutar:** apagar o SparkApplication e criar outro com o mesmo nome logo em seguida falhava com "driver pod already exist", porque o pod driver antigo some **depois**. O DAG e os scripts `spark.*` agora esperam o pod sumir.
+4. **Memória:** Airflow + Spark + Metabase passam do teto do Docker (5,65 GiB). Por isso o DAG desliga o Metabase durante a execução e o religa no fim, **mesmo se uma etapa falhar** (teardown, que não esconde a falha no estado do DAG). Com 8 GiB ou mais no Docker, `pausar_metabase` pode ser desmarcado.
+5. **Testes de saúde sob carga:** o `liveness` padrão do scheduler estourava o tempo durante o Spark, o pod reiniciava e levava a tarefa junto. Prazos e tolerância maiores no `helm/airflow-values.yaml`.
+6. **Plano de controle do kind:** o `kube-controller-manager` e o `kube-scheduler` reiniciavam por `leaderelection lost` (22 e 25 reinícios em 24 h) sob a carga do Spark. Enquanto estavam fora, nada era criado: o Metabase **não foi religado** (a mudança de réplicas ficou esperando) até o plano de controle voltar. A eleição de líder agora tem prazos folgados (`lease` de 120 s) no `kind-config.yaml` (`kubeadmConfigPatches`), validado num cluster descartável e aplicado ao cluster atual. Em clusters criados antes disso, a mudança só vale ao recriar o cluster (`derrubar` + `subir`).
+
+**Ainda não verificado:** uma segunda execução completa do DAG já com o plano de controle endurecido, e a subida do zero com o Airflow no `subir`.
+
 
 ---
 
@@ -552,8 +600,16 @@ pipeline-olist/
 | Operator sem webhook | Com / sem | Sem: os Secrets chegam por `spark.kubernetes.driver.secretKeyRef.*`, sem certificados para gerenciar |
 | Geolocalização na Silver | Manter tudo / um CEP por linha | Um CEP por linha, com a mediana das coordenadas |
 | Datas incoerentes | Descartar / marcar | Marcar (`data_incoerente` e `motivo_data`) |
-| Como outra máquina obtém os CSVs | Download manual do Kaggle / script baixa de um Release do GitHub | Release do GitHub |
-| Como recriar os painéis | Script na API do Metabase / restaurar o banco do Metabase | Script |
+| Como outra máquina obtém os CSVs | Download manual do Kaggle / script baixa de um Release do GitHub / CSVs no próprio repositório | **CSVs no repositório** (`api/dados/`, sem conversão de fim de linha): clonar e rodar, sem download |
+| Como recriar os painéis | Script na API do Metabase / restaurar o banco do Metabase | Script (`bi/configurar_metabase.py`, idempotente) |
+| Chart do Metabase | `pmint93/metabase` (comunidade) / outro | `pmint93/metabase` 2.27.8, com imagem oficial `metabase/metabase` fixada (o Metabase não publica chart oficial) |
+| Usuário do Metabase na Gold | Usuário `postgres` / usuário só de leitura | `bi_leitor`, só `SELECT` no schema `gold` |
+| Cadastro do mapa | API do Metabase / variável `MB_CUSTOM_GEOJSON` | Variável de ambiente no Helm (a API recusa URLs internas) |
+| Servir o GeoJSON | Internet (raw do GitHub) / API do projeto | API do projeto (`/mapas/brasil-estados.geojson`): sem internet nem dependência do repositório |
+| Onde roda o Airflow | Cloud Composer (Google) / Docker Compose / dentro do kind | Dentro do kind, com o chart oficial (local, sem custo, enxerga o Spark Operator) |
+| Executor do Airflow | Celery / Kubernetes / Local | LocalExecutor (cabe na memória; as etapas já são jobs do Kubernetes) |
+| DAG pausado ao nascer | Ativo / pausado | Pausado: ligar é uma escolha (a máquina pode não estar ligada às 03:00) |
+| CI (GitHub Actions) | Com / sem | **Sem**: projeto para rodar local (clonar e rodar); testes à mão |
 | Grão da Gold | Uma tabela única / fato por item + agregadas | Fato por item + agregadas |
 | Onde filtrar o período | Silver / Gold | Gold |
 | Reexecução da coleta | Apagar e recarregar / upsert | `COPY` + upsert, com tabela de controle |
