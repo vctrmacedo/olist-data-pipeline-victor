@@ -1,0 +1,85 @@
+# Airflow (chart oficial apache-airflow/airflow 1.22.0, Airflow 3.2.2), enxuto para rodar no kind.
+#   - LocalExecutor: as tarefas rodam dentro do próprio scheduler (sem Celery, Redis nem workers separados);
+#   - sem triggerer, flower, statsd e pgbouncer; o banco é o Postgres do projeto (banco "airflow", usuário "airflow");
+#   - o DAG e os manifestos dos jobs chegam por ConfigMaps (criados por scripts/airflow.*), sem git-sync;
+#   - senhas e chaves vêm do Secret "airflow-credentials"; a senha do banco entra por --set-string no script de subida.
+executor: LocalExecutor
+
+postgresql:
+  enabled: false
+redis:
+  enabled: false
+statsd:
+  enabled: false
+triggerer:
+  enabled: false
+flower:
+  enabled: false
+pgbouncer:
+  enabled: false
+
+data:
+  metadataConnection:
+    user: airflow
+    protocol: postgresql
+    host: postgres
+    port: 5432
+    db: airflow
+    sslmode: disable
+    # pass: definido no script de subida (--set-string data.metadataConnection.pass=...)
+
+fernetKeySecretName: airflow-credentials
+apiSecretKeySecretName: airflow-credentials
+jwtSecretName: airflow-credentials
+
+# O DAG e os manifestos (ConfigMaps airflow-dags e airflow-manifestos) são montados no scheduler, no dag-processor e
+# no api-server. Cada arquivo do DAG é montado com subPath: o Airflow não varre uma pasta de ConfigMap, porque os
+# links simbólicos dela (..data) parecem um laço ("Detected recursive loop"). Como subPath não se atualiza sozinho, o
+# script de subida passa o hash do DAG em anotação dos pods (dags-hash), e eles reiniciam quando o DAG muda.
+volumes:
+  - name: dags
+    configMap: { name: airflow-dags }
+  - name: manifestos
+    configMap: { name: airflow-manifestos }
+volumeMounts:
+  - { name: dags, mountPath: /opt/airflow/dags/olist_pipeline.py, subPath: olist_pipeline.py, readOnly: true }
+  - { name: dags, mountPath: /opt/airflow/dags/olist_k8s.py, subPath: olist_k8s.py, readOnly: true }
+  - { name: manifestos, mountPath: /opt/airflow/manifestos, readOnly: true }
+
+# Usuário administrador; a senha vem do Secret, via --set-string createUserJob.defaultUser.password=...
+createUserJob:
+  defaultUser:
+    username: admin
+    email: admin@olist.local
+
+# Sob carga do Spark (o nó do kind tem poucos núcleos e pouca memória) o teste de saúde padrão estourava o tempo,
+# o scheduler era reiniciado e levava a tarefa junto. Mais tempo e mais tentativas evitam isso.
+scheduler:
+  livenessProbe: { initialDelaySeconds: 30, timeoutSeconds: 90, failureThreshold: 10, periodSeconds: 60 }
+  resources:
+    requests: { cpu: 100m, memory: 512Mi }
+    limits: { memory: 1536Mi }
+dagProcessor:
+  livenessProbe: { initialDelaySeconds: 30, timeoutSeconds: 90, failureThreshold: 10, periodSeconds: 60 }
+  resources:
+    requests: { cpu: 50m, memory: 256Mi }
+    limits: { memory: 1Gi }
+
+apiServer:
+  resources:
+    requests: { cpu: 50m, memory: 384Mi }
+    limits: { memory: 1280Mi }
+  service:
+    type: NodePort
+    ports:
+      - { name: api-server, port: 8080, nodePort: 30808 }   # exposto em 127.0.0.1:8080 pelo kind-config.yaml
+
+config:
+  core:
+    load_examples: 'False'
+    default_timezone: 'America/Sao_Paulo'
+    parallelism: 2                      # no máximo 2 tarefas ao mesmo tempo: o Spark disputa a memória do nó
+  scheduler:
+    min_file_process_interval: 60       # relê o DAG a cada minuto (o padrão é a cada 30 s)
+  api:
+    expose_config: 'False'

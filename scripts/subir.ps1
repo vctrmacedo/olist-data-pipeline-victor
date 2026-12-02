@@ -9,11 +9,18 @@
   5. Aplica os scripts de sql/ no Postgres.
   6. Constrói a API Olist e a coloca no cluster.
   7. Roda a coleta (API -> schema raw), a menos que use -SemColeta.
+  8. Roda o pipeline Spark (Bronze, Silver, Gold e a qualidade entre elas), a menos que use -SemColeta ou -SemPipeline.
+  9. Instala o Metabase (depois do pipeline, para o pico de memória não somar com o Spark) e configura a conexão com a Gold, as perguntas e o painel.
+  10. Instala o Airflow (scheduler do pipeline) e publica o DAG, a menos que use -SemAirflow.
 .PARAMETER SemColeta
-  Sobe a infraestrutura e a API, mas não roda a coleta (para rodar depois com .\scripts\coletar.ps1).
+  Sobe a infraestrutura e a API, mas não roda a coleta nem o pipeline (para rodar depois com .\scripts\coletar.ps1).
+.PARAMETER SemAirflow
+  Não instala o Airflow (poupa cerca de 1 GiB de memória). O pipeline continua rodando por .\scripts\spark.ps1.
+.PARAMETER SemPipeline
+  Roda a coleta, mas não o pipeline Spark (para rodar depois com .\scripts\spark.ps1 -Acao rodar -Job todos).
 #>
 [CmdletBinding()]
-param([switch]$SemColeta)
+param([switch]$SemColeta, [switch]$SemPipeline, [switch]$SemAirflow)
 
 $ErrorActionPreference = 'Stop'
 
@@ -25,7 +32,8 @@ $PgChart  = 'oci://registry-1.docker.io/cloudpirates/postgres'
 $PgVer    = '0.22.1'
 $MinioVer = '5.4.0'
 $SparkOpVer = '2.6.0'
-$Portas   = 5432, 9000, 9001, 8000, 3000
+$MetabaseVer = '2.27.8'
+$Portas   = 5432, 9000, 9001, 8000, 3000, 8080
 
 function Passo([string]$Texto) { Write-Host "`n==> $Texto" -ForegroundColor Cyan }
 
@@ -117,6 +125,9 @@ if (-not (Tenta kubectl @('--context', $Ctx, 'get', 'namespace', $Ns))) {
 }
 Garantir-Secret 'postgres-credentials' @{ 'postgres-password' = (Novo-Segredo) }
 Garantir-Secret 'minio-credentials'    @{ 'rootUser' = 'olist'; 'rootPassword' = (Novo-Segredo) }
+# O Metabase tem o próprio banco e usuário no Postgres, e um usuário só de leitura (bi_leitor) para a Gold.
+Garantir-Secret 'metabase-credentials' @{ 'db-user' = 'metabase'; 'db-password' = (Novo-Segredo); 'encryption-key' = (Novo-Segredo);
+                                          'bi-password' = (Novo-Segredo); 'admin-password' = ((Novo-Segredo) + 'A1a') }
 
 # --- 4. Serviços de terceiros (Helm) ----------------------------------------
 Passo 'Postgres (Helm)'
@@ -149,7 +160,7 @@ if (-not (Tenta kubectl ($k + @('wait', '--for=condition=complete', 'job/init-db
 # --- 6. API Olist ------------------------------------------------------------
 # A tag da imagem é um hash do código: só reconstrói e recarrega quando algo muda.
 Passo 'API Olist (imagem e Deployment)'
-$hashes = 'main.py', 'requirements.txt', 'Dockerfile' | ForEach-Object { (Get-FileHash (Join-Path $Raiz "api/$_") -Algorithm SHA256).Hash }
+$hashes = 'main.py', 'requirements.txt', 'Dockerfile', 'mapas/brasil-estados.geojson' | ForEach-Object { (Get-FileHash (Join-Path $Raiz "api/$_") -Algorithm SHA256).Hash }
 $bytes = [Text.Encoding]::UTF8.GetBytes(($hashes -join ''))
 $tag = (Get-FileHash -InputStream ([IO.MemoryStream]::new($bytes)) -Algorithm SHA256).Hash.Substring(0, 12).ToLower()
 $imagem = "olist-api:$tag"
@@ -174,6 +185,41 @@ if ($SemColeta) {
     & (Join-Path $PSScriptRoot 'coletar.ps1')
 }
 
+# --- 8. Pipeline Spark: Bronze -> Silver -> qualidade -> Gold -> qualidade ------
+# Para no primeiro erro (inclusive de qualidade): dado ruim não chega ao BI.
+if ($SemColeta -or $SemPipeline) {
+    Write-Host 'Pipeline pulado. Para rodar depois: .\scripts\spark.ps1 -Acao rodar -Job todos'
+    Write-Host 'Depois do pipeline, configure o Metabase: .\scripts\metabase.ps1'
+} else {
+    & (Join-Path $PSScriptRoot 'spark.ps1') -Acao rodar -Job todos
+}
+
+# --- 9. Metabase (banco, usuários e Helm) ------------------------------------
+# Instalado DEPOIS do pipeline: o Spark e o Metabase juntos passam de 4,9 GiB no nó do kind (medido), então o
+# Metabase só entra quando os jobs do Spark já terminaram. Precisa do schema gold (scripts SQL).
+Passo 'Metabase (banco, usuários e Helm)'
+Tenta kubectl ($k + @('delete', 'job', 'metabase-db', '--ignore-not-found')) | Out-Null
+Executar kubectl ($k + @('apply', '-f', (Join-Path $Raiz 'k8s/base/metabase/db.yaml')))
+if (-not (Tenta kubectl ($k + @('wait', '--for=condition=complete', 'job/metabase-db', '--timeout=300s')))) {
+    & kubectl @k logs job/metabase-db
+    throw 'O Job metabase-db não terminou com sucesso (veja o log acima).'
+}
+Executar helm @('repo', 'add', 'pmint93', 'https://pmint93.github.io/helm-charts', '--force-update')
+Executar helm @('upgrade', '--install', 'metabase', 'pmint93/metabase', '--version', $MetabaseVer,
+    '--kube-context', $Ctx, '-n', $Ns, '-f', (Join-Path $Raiz 'helm/metabase-values.yaml'), '--wait', '--timeout', '10m')
+
+if (-not ($SemColeta -or $SemPipeline)) {
+    # --- 10. Metabase: conexão com a Gold, perguntas e painel (precisa das tabelas da Gold) ---
+    & (Join-Path $PSScriptRoot 'metabase.ps1')
+}
+
+# --- 11. Airflow: scheduler do pipeline (o DAG nasce pausado) ----------------------------
+if ($SemAirflow) {
+    Write-Host 'Airflow pulado (-SemAirflow). Para instalar depois: .\scriptsirflow.ps1'
+} else {
+    & (Join-Path $PSScriptRoot 'airflow.ps1')
+}
+
 # --- Pronto ------------------------------------------------------------------
 Passo 'Ambiente no ar'
 Write-Host @"
@@ -181,6 +227,8 @@ Postgres        127.0.0.1:5432   banco: olist   usuário do banco: postgres
 MinIO (S3)      http://127.0.0.1:9000
 MinIO (console) http://127.0.0.1:9001   usuário do MinIO: olist
 API Olist       http://127.0.0.1:8000/docs
+Metabase        http://127.0.0.1:3000   (login em .\scripts\credenciais.ps1)
+Airflow         http://127.0.0.1:8080   (login em .\scripts\credenciais.ps1)
 Senhas          .\scripts\credenciais.ps1
 Derrubar tudo   .\scripts\derrubar.ps1
 "@

@@ -7,6 +7,22 @@ nodes:
   - role: control-plane
     # Versão do Kubernetes fixada (com digest, para ser reproduzível).
     image: kindest/node:v1.35.8@sha256:07b2536e30b803ed61d1677a79df6115f798ce64c80f9e22f6ed45afd09323c0
+    # O Spark pode deixar o nó lento por alguns minutos. Com a eleição de líder padrão (lease de 15 s), o
+    # controller-manager e o scheduler perdiam o "bastão" e reiniciavam (22 reinícios em 24 h); nesse intervalo,
+    # nada era criado, nem pods nem réplicas. Prazos mais folgados evitam isso.
+    kubeadmConfigPatches:
+      - |
+        kind: ClusterConfiguration
+        controllerManager:
+          extraArgs:
+            leader-elect-lease-duration: "120s"
+            leader-elect-renew-deadline: "100s"
+            leader-elect-retry-period: "10s"
+        scheduler:
+          extraArgs:
+            leader-elect-lease-duration: "120s"
+            leader-elect-renew-deadline: "100s"
+            leader-elect-retry-period: "10s"
     extraMounts:
       # Pasta dos CSVs da Olist, lida pela API (fora do Git).
       - hostPath: __DADOS_DIR__
@@ -32,5 +48,9 @@ nodes:
         protocol: TCP
       - containerPort: 30300   # Metabase (fase 8)
         hostPort: 3000
+        listenAddress: "127.0.0.1"
+        protocol: TCP
+      - containerPort: 30808   # Airflow (agendador do pipeline)
+        hostPort: 8080
         listenAddress: "127.0.0.1"
         protocol: TCP

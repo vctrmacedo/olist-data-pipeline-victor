@@ -20,3 +20,13 @@ Write-Host 'MinIO'
 Write-Host '  console: http://127.0.0.1:9001   API S3: http://127.0.0.1:9000'
 Write-Host "  usuário: $(Ler-Secret 'minio-credentials' 'rootUser')"
 Write-Host "  senha:   $(Ler-Secret 'minio-credentials' 'rootPassword')"
+Write-Host 'Metabase'
+Write-Host '  endereço: http://127.0.0.1:3000'
+Write-Host "  e-mail: admin@olist.local"
+Write-Host "  senha:  $(Ler-Secret 'metabase-credentials' 'admin-password')"
+Write-Host 'Metabase lendo a Gold (usuário só de leitura do Postgres, já configurado no Metabase)'
+Write-Host "  usuário: bi_leitor   senha: $(Ler-Secret 'metabase-credentials' 'bi-password')"
+Write-Host 'Airflow (scheduler do pipeline)'
+Write-Host '  endereço: http://127.0.0.1:8080'
+Write-Host '  usuário: admin'
+Write-Host "  senha:   $(Ler-Secret 'airflow-credentials' 'admin-password')"

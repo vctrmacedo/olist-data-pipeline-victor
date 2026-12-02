@@ -1,0 +1,36 @@
+# Prepara o Postgres para o Airflow: banco e usuário "airflow", onde ele guarda o histórico das execuções.
+# Pode ser repetido: não duplica nada e reaplica a senha do Secret.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: airflow-db
+spec:
+  backoffLimit: 3
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: psql
+          image: postgres:18.7
+          imagePullPolicy: IfNotPresent
+          env:
+            - { name: PGHOST, value: postgres }
+            - { name: PGUSER, value: postgres }
+            - { name: PGDATABASE, value: olist }
+            - name: PGPASSWORD
+              valueFrom: { secretKeyRef: { name: postgres-credentials, key: postgres-password } }
+            - name: AF_SENHA
+              valueFrom: { secretKeyRef: { name: airflow-credentials, key: db-password } }
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              until pg_isready -q; do echo "aguardando o Postgres..."; sleep 2; done
+              psql -v ON_ERROR_STOP=1 -v af_senha="$AF_SENHA" <<'SQL'
+              SELECT 'CREATE ROLE airflow LOGIN' WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'airflow') \gexec
+              ALTER ROLE airflow PASSWORD :'af_senha';
+              SELECT 'CREATE DATABASE airflow OWNER airflow' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'airflow') \gexec
+              SQL
+              echo "Airflow: banco e usuário prontos."
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { memory: 256Mi }

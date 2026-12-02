@@ -9,13 +9,16 @@
   Idem, até esta data (inclusive). Use a mesma data nas duas para coletar um único dia.
 .PARAMETER Tamanho
   Linhas por página (padrão 1000, máximo 5000).
+.PARAMETER SoImagem
+  Só constrói a imagem da coleta, carrega no cluster e registra a tag (o Airflow usa isso); não roda a coleta.
 #>
 [CmdletBinding()]
 param(
     [string[]]$Tabelas = @(),
     [string]$DataInicio = '',
     [string]$DataFim = '',
-    [int]$Tamanho = 0
+    [int]$Tamanho = 0,
+    [switch]$SoImagem
 )
 
 $ErrorActionPreference = 'Stop'
@@ -45,6 +48,16 @@ function Tenta {
     return $ok
 }
 
+# Registra a tag da imagem no ConfigMap "imagens": é de lá que o Airflow lê qual imagem usar nos jobs.
+function Registrar-Imagem([string]$Chave, [string]$Imagem) {
+    if (-not (Tenta kubectl ($k + @('get', 'configmap', 'imagens')))) { Tenta kubectl ($k + @('create', 'configmap', 'imagens')) | Out-Null }
+    $arq = [IO.Path]::GetTempFileName()
+    try {
+        [IO.File]::WriteAllText($arq, "{`"data`":{`"$Chave`":`"$Imagem`"}}", (New-Object Text.UTF8Encoding $false))
+        Executar kubectl ($k + @('patch', 'configmap', 'imagens', '--type', 'merge', '--patch-file', $arq))
+    } finally { Remove-Item $arq -ErrorAction SilentlyContinue }
+}
+
 if (-not (Tenta kubectl @('--context', $Ctx, 'get', 'namespace', $Ns))) {
     throw "O cluster '$Cluster' não está no ar. Rode .\scripts\subir.ps1 primeiro."
 }
@@ -61,6 +74,8 @@ Executar docker @('build', '-t', $imagem, (Join-Path $Raiz 'coleta'))
 if (-not (Tenta docker @('exec', "$Cluster-control-plane", 'sh', '-c', "crictl images | grep -q 'olist-coleta.*$tag'"))) {
     Executar kind @('load', 'docker-image', $imagem, '--name', $Cluster)
 }
+Registrar-Imagem 'coleta' $imagem
+if ($SoImagem) { return }
 
 # --- Job -----------------------------------------------------------------------
 Passo 'Job de coleta'

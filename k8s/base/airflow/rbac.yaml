@@ -1,0 +1,38 @@
+# O Airflow (scheduler, onde as tarefas rodam) precisa de permissão para criar e acompanhar os jobs do pipeline
+# no namespace olist: SparkApplications (Bronze, Silver, Gold e qualidade) e o Job de coleta. Só isso.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: airflow-pipeline
+rules:
+  - apiGroups: ["sparkoperator.k8s.io"]
+    resources: ["sparkapplications"]
+    verbs: ["get", "list", "watch", "create", "delete"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["get", "list", "watch", "create", "delete"]
+  - apiGroups: [""]
+    resources: ["pods", "pods/log"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["imagens"]          # tags das imagens do Spark e da coleta (escritas por scripts/*.ps1|sh)
+    verbs: ["get"]
+  # Pausar e religar o Metabase durante o pipeline (libera ~1,4 GiB de memória para o Spark). Só o Metabase.
+  - apiGroups: ["apps"]
+    resources: ["deployments", "deployments/scale"]
+    resourceNames: ["metabase"]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: airflow-pipeline
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: airflow-pipeline
+subjects:
+  - kind: ServiceAccount
+    name: airflow-scheduler
+    namespace: olist

@@ -16,3 +16,13 @@ echo 'MinIO'
 echo '  console: http://127.0.0.1:9001   API S3: http://127.0.0.1:9000'
 echo "  usuário: $(ler minio-credentials rootUser)"
 echo "  senha:   $(ler minio-credentials rootPassword)"
+echo 'Metabase'
+echo '  endereço: http://127.0.0.1:3000'
+echo '  e-mail: admin@olist.local'
+echo "  senha:  $(ler metabase-credentials admin-password)"
+echo 'Metabase lendo a Gold (usuário só de leitura do Postgres, já configurado no Metabase)'
+echo "  usuário: bi_leitor   senha: $(ler metabase-credentials bi-password)"
+echo 'Airflow (scheduler do pipeline)'
+echo '  endereço: http://127.0.0.1:8080'
+echo '  usuário: admin'
+echo "  senha:   $(ler airflow-credentials admin-password)"
