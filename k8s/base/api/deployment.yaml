@@ -1,0 +1,66 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  labels:
+    app: api
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: api
+  template:
+    metadata:
+      labels:
+        app: api
+    spec:
+      containers:
+        - name: api
+          # O script de subida troca "local" pelo hash do código (olist-api:<hash>) e carrega a imagem no kind.
+          image: olist-api:local
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8000
+          env:
+            - name: DADOS_DIR
+              value: /dados
+          volumeMounts:
+            - name: dados
+              mountPath: /dados
+              readOnly: true
+          # A API leva alguns segundos para ler os CSVs; só recebe tráfego depois disso.
+          startupProbe:
+            httpGet:
+              path: /saude
+              port: 8000
+            periodSeconds: 3
+            failureThreshold: 60
+          readinessProbe:
+            httpGet:
+              path: /saude
+              port: 8000
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /saude
+              port: 8000
+            periodSeconds: 20
+            failureThreshold: 3
+          # Memória adaptativa: pede pouco, pode crescer até o teto.
+          resources:
+            requests:
+              cpu: 100m
+              memory: 512Mi
+            limits:
+              memory: 1Gi
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: dados
+          hostPath:
+            path: /dados
+            type: Directory

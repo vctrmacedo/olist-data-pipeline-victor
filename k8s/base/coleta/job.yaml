@@ -1,0 +1,50 @@
+# Coleta API -> Postgres. O script scripts/coletar.* troca os valores __...__ e roda o Job.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: coleta
+spec:
+  backoffLimit: 1
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: coleta
+          image: olist-coleta:local
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: API_URL
+              value: http://api:8000
+            - name: PGHOST
+              value: postgres
+            - name: PGDATABASE
+              value: olist
+            - name: PGUSER
+              value: postgres
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-credentials
+                  key: postgres-password
+            # Vazio = padrão (todas as tabelas, sem filtro de data, 1000 linhas por página).
+            - name: COLETA_TABELAS
+              value: "__TABELAS__"
+            - name: COLETA_DATA_INICIO
+              value: "__DATA_INICIO__"
+            - name: COLETA_DATA_FIM
+              value: "__DATA_FIM__"
+            - name: COLETA_TAMANHO
+              value: "__TAMANHO__"
+          # Memória adaptativa: pede pouco, pode crescer até o teto.
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]

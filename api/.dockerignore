@@ -1,0 +1,5 @@
+# Os CSVs (cerca de 120 MB) nunca entram na imagem: são montados em tempo de execução.
+dados/
+__pycache__/
+*.pyc
+.pytest_cache/
