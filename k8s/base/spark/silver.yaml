@@ -1,0 +1,40 @@
+# Job da camada Silver: lê a Bronze (Parquet no MinIO), limpa, tipa e junta, e grava a Silver.
+# O script scripts/spark.* troca "olist-spark:local" pela imagem com o hash do código.
+apiVersion: sparkoperator.k8s.io/v1beta2
+kind: SparkApplication
+metadata:
+  name: silver
+spec:
+  type: Python
+  pythonVersion: "3"
+  mode: cluster
+  image: olist-spark:local
+  imagePullPolicy: IfNotPresent
+  mainApplicationFile: local:///opt/app/silver.py
+  sparkVersion: "3.5.10"
+  restartPolicy:
+    type: Never
+  sparkConf:
+    # As senhas chegam como variáveis de ambiente, lidas dos Secrets (nunca ficam no código).
+    spark.kubernetes.driver.secretKeyRef.PGPASSWORD: "postgres-credentials:postgres-password"
+    spark.kubernetes.driver.secretKeyRef.MINIO_USER: "minio-credentials:rootUser"
+    spark.kubernetes.driver.secretKeyRef.MINIO_PASSWORD: "minio-credentials:rootPassword"
+    spark.ui.enabled: "false"
+    # O container mata o executor se heap + memória do Python passar do teto (já houve OOMKilled com 1g).
+    # Adaptativo: o heap fica em 1g, mas o container pode usar até 1g + 768m.
+    spark.executor.memoryOverhead: "768m"
+    spark.driver.memoryOverhead: "384m"
+  driver:
+    cores: 1
+    coreRequest: "100m"
+    memory: "768m"
+    serviceAccount: spark
+    labels:
+      app: silver
+  executor:
+    instances: 1
+    cores: 1
+    coreRequest: "100m"
+    memory: "1g"
+    labels:
+      app: silver

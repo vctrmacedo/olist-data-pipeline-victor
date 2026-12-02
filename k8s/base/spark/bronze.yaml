@@ -1,0 +1,36 @@
+# Job da camada Bronze: Postgres (raw) -> Parquet no MinIO.
+# O script scripts/spark.* troca "olist-spark:local" pela imagem com o hash do código.
+apiVersion: sparkoperator.k8s.io/v1beta2
+kind: SparkApplication
+metadata:
+  name: bronze
+spec:
+  type: Python
+  pythonVersion: "3"
+  mode: cluster
+  image: olist-spark:local
+  imagePullPolicy: IfNotPresent
+  mainApplicationFile: local:///opt/app/bronze.py
+  sparkVersion: "3.5.10"
+  restartPolicy:
+    type: Never
+  sparkConf:
+    # As senhas chegam como variáveis de ambiente, lidas dos Secrets (nunca ficam no código).
+    spark.kubernetes.driver.secretKeyRef.PGPASSWORD: "postgres-credentials:postgres-password"
+    spark.kubernetes.driver.secretKeyRef.MINIO_USER: "minio-credentials:rootUser"
+    spark.kubernetes.driver.secretKeyRef.MINIO_PASSWORD: "minio-credentials:rootPassword"
+    spark.ui.enabled: "false"
+  driver:
+    cores: 1
+    coreRequest: "100m"
+    memory: "1g"
+    serviceAccount: spark
+    labels:
+      app: bronze
+  executor:
+    instances: 1
+    cores: 1
+    coreRequest: "100m"
+    memory: "1g"
+    labels:
+      app: bronze
