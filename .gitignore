@@ -3,5 +3,4 @@ __pycache__/
 .pytest_cache/
 .ipynb_checkpoints/
 .env
-api/dados/*.csv
 api/dados/*.zip

@@ -1,2 +1,6 @@
 # Scripts de shell precisam de fim de linha LF, mesmo quando clonados no Windows.
 *.sh text eol=lf
+
+# Os CSVs da Olist entram no repositório SEM nenhuma conversão. Os comentários das avaliações têm quebras
+# de linha CRLF dentro do texto: se o Git trocasse o fim de linha ao clonar no Windows, os dados mudariam.
+api/dados/*.csv -text
