@@ -21,6 +21,6 @@ ENV PYTHONPATH=/opt/spark/python:/opt/spark/python/lib/py4j-0.10.9.7-src.zip \
     PYTHONDONTWRITEBYTECODE=1
 
 WORKDIR /opt/app
-COPY config.py bronze.py silver.py gold.py /opt/app/
+COPY config.py bronze.py silver.py gold.py qualidade.py /opt/app/
 
 USER 185
