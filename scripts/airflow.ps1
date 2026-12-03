@@ -96,6 +96,8 @@ $texto = (Get-Content (Join-Path $Raiz 'airflow/dags/olist_pipeline.py'), (Join-
 $hash = (Get-FileHash -InputStream ([IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes($texto.Replace("`r`n", "`n")))) -Algorithm SHA256).Hash.Substring(0, 12).ToLower()
 
 # --- 5. Helm ----------------------------------------------------------------------------------
+# SEM --wait no Helm: a migração do banco roda num hook post-install, e os pods só ficam prontos depois dela.
+# Com --wait o Helm esperaria os pods antes de rodar o hook, e numa instalação nova nada andaria.
 Passo 'Airflow (Helm; a primeira vez baixa a imagem, que é grande)'
 Executar helm @('repo', 'add', 'apache-airflow', 'https://airflow.apache.org', '--force-update')
 Executar helm @('upgrade', '--install', 'airflow', 'apache-airflow/airflow', '--version', $AirflowVer,
@@ -103,7 +105,13 @@ Executar helm @('upgrade', '--install', 'airflow', 'apache-airflow/airflow', '--
     '--set-string', "data.metadataConnection.pass=$(Ler-Segredo 'airflow-credentials' 'db-password')",
     '--set-string', "createUserJob.defaultUser.password=$(Ler-Segredo 'airflow-credentials' 'admin-password')",
     '--set-string', "scheduler.podAnnotations.dags-hash=$hash", '--set-string', "dagProcessor.podAnnotations.dags-hash=$hash",
-    '--wait', '--timeout', '15m')
+    '--timeout', '15m')
+foreach ($recurso in 'statefulset/airflow-scheduler', 'deployment/airflow-dag-processor', 'deployment/airflow-api-server') {
+    if (-not (Tenta kubectl ($k + @('rollout', 'status', $recurso, '--timeout=900s')))) {
+        & kubectl @k get pods
+        throw "O Airflow não ficou pronto ($recurso). Veja os pods acima e o log com: kubectl -n $Ns logs $recurso"
+    }
+}
 
 Write-Host "`nAirflow pronto: http://127.0.0.1:8080   (usuário admin; senha em .\scripts\credenciais.ps1)" -ForegroundColor Green
 Write-Host 'O DAG olist_pipeline nasce PAUSADO: ative-o na tela para o agendamento diário (03:00) ou use "Trigger" para rodar agora.'

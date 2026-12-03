@@ -58,6 +58,8 @@ if command -v sha256sum >/dev/null 2>&1; then hasher=(sha256sum); else hasher=(s
 hash="$(cat "$RAIZ/airflow/dags/olist_pipeline.py" "$RAIZ/airflow/dags/olist_k8s.py" | tr -d '\r' | "${hasher[@]}" | cut -c1-12)"
 
 # --- 5. Helm ---
+# SEM --wait no Helm: a migração do banco roda num hook post-install, e os pods só ficam prontos depois dela.
+# Com --wait o Helm esperaria os pods antes de rodar o hook, e numa instalação nova nada andaria.
 passo 'Airflow (Helm; a primeira vez baixa a imagem, que é grande)'
 helm repo add apache-airflow https://airflow.apache.org --force-update >/dev/null
 helm upgrade --install airflow apache-airflow/airflow --version "$AIRFLOW_VER" \
@@ -65,7 +67,13 @@ helm upgrade --install airflow apache-airflow/airflow --version "$AIRFLOW_VER" \
   --set-string "data.metadataConnection.pass=$(ler_segredo airflow-credentials db-password)" \
   --set-string "createUserJob.defaultUser.password=$(ler_segredo airflow-credentials admin-password)" \
   --set-string "scheduler.podAnnotations.dags-hash=$hash" --set-string "dagProcessor.podAnnotations.dags-hash=$hash" \
-  --wait --timeout 15m
+  --timeout 15m
+for recurso in statefulset/airflow-scheduler deployment/airflow-dag-processor deployment/airflow-api-server; do
+  if ! k rollout status "$recurso" --timeout=900s; then
+    k get pods
+    erro "O Airflow não ficou pronto ($recurso). Veja os pods acima e o log com: kubectl -n $NS logs $recurso"
+  fi
+done
 
 printf '\nAirflow pronto: http://127.0.0.1:8080   (usuário admin; senha em ./scripts/credenciais.sh)\n'
 echo 'O DAG olist_pipeline nasce PAUSADO: ative-o na tela para o agendamento diário (03:00) ou use "Trigger" para rodar agora.'

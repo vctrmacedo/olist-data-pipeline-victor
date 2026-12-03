@@ -4,6 +4,7 @@ Não precisam do Airflow nem do Kubernetes: o DAG é lido como texto (ast) e o m
 do Kubernetes dentro das funções que falam com o cluster.
 """
 import ast
+import subprocess
 import types
 from pathlib import Path
 
@@ -224,6 +225,26 @@ def test_rbac_do_airflow_so_permite_o_que_o_pipeline_precisa():
     cm = next(r for r in papel["rules"] if "configmaps" in r["resources"])
     assert cm["resourceNames"] == ["imagens"] and cm["verbs"] == ["get"]
     assert not any("secrets" in r["resources"] for r in papel["rules"])
+
+
+@pytest.mark.parametrize("script", ["airflow.ps1", "airflow.sh"])
+def test_instalacao_do_airflow_nao_usa_wait_do_helm_e_espera_os_pods_depois(script):
+    """Regressão: a migração do banco é um hook post-install; com `helm --wait` uma instalação nova nunca termina."""
+    linhas = (RAIZ / "scripts" / script).read_text(encoding="utf-8-sig").splitlines()
+    codigo = "\n".join(l for l in linhas if not l.lstrip().startswith("#"))
+    inicio = codigo.index("apache-airflow/airflow")
+    assert "--wait" not in codigo[inicio:]
+    assert "rollout" in codigo[inicio:] and "airflow-scheduler" in codigo[inicio:]
+
+
+def test_scripts_sh_estao_no_git_com_permissao_de_execucao():
+    """Regressão: criados no Windows, entravam como 100644 e davam "Permission denied" no Linux e no macOS."""
+    try:
+        saida = subprocess.run(["git", "ls-files", "-s", "scripts/*.sh"], cwd=RAIZ, capture_output=True, text=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        pytest.skip("sem git ou fora de um repositório")
+    modos = {l.split("\t")[1]: l.split()[0] for l in saida.splitlines()}
+    assert modos and all(m == "100755" for m in modos.values()), modos
 
 
 def test_helm_do_airflow_e_enxuto_e_nao_guarda_senha():
