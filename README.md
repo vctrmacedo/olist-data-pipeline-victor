@@ -82,8 +82,11 @@ Exemplo no Windows (uma linha por programa): `winget install Kubernetes.kind`, `
 ```powershell
 git clone https://github.com/vctrmacedo/olist-data-pipeline-victor.git
 cd olist-data-pipeline-victor
+Set-ExecutionPolicy -Scope Process Bypass   # só no Windows: libera os scripts nesta janela
 .\scripts\subir.ps1          # Linux/macOS: ./scripts/subir.sh
 ```
+
+Sem a linha do `Set-ExecutionPolicy`, um Windows com a configuração padrão recusa os arquivos `.ps1`. Ela vale só para a janela aberta: repita ao abrir outra.
 
 O script é **repetível** (pode rodar de novo sem quebrar nada) e faz, em ordem: confere os pré-requisitos → cria o cluster kind → gera senhas aleatórias (Secrets) → instala Postgres, MinIO e Spark Operator → cria os schemas → publica a API → **coleta** os dados → roda o **pipeline** (Bronze, Silver, qualidade, Gold, qualidade) → instala e configura o **Metabase**. O pipeline sozinho leva cerca de 12 minutos; a primeira subida demora mais por causa do download das imagens.
 
@@ -134,6 +137,79 @@ python -m venv .venv
 ```
 
 Os testes marcados "com serviços" usam o Postgres e o MinIO do cluster e são pulados quando ele não está no ar (no pytest local, defina `PGPASSWORD` com a senha do Postgres para que eles rodem; sem ela, 34 testes são pulados).
+
+## Usando no dia a dia
+
+### Desligar e religar (sem perder nada)
+
+O cluster é um container do Docker. Parar e iniciar **mantém os dados, os painéis e as senhas**; não é preciso rodar o `subir` de novo.
+
+```powershell
+docker stop olist-control-plane     # desliga e libera memória e portas
+docker start olist-control-plane    # religa (com o Docker Desktop aberto)
+```
+
+Depois de reiniciar o computador ou o Docker Desktop, rode o `docker start`. Os serviços voltam sozinhos, cada um no seu tempo (medido no computador de desenvolvimento): a **API** em cerca de 1 minuto, o **MinIO** em cerca de 3, e o **Airflow** e o **Metabase** em cerca de **8 minutos**. Enquanto isso, a página não abre: é só esperar.
+
+> `.\scripts\derrubar.ps1` é diferente: **apaga** o cluster e todos os dados dele.
+
+### Links de acesso
+
+| Serviço | Link | Login | O que fazer lá |
+|---|---|---|---|
+| **Metabase** | [127.0.0.1:3000](http://127.0.0.1:3000) | `admin@olist.local` | Ver o painel |
+| **Airflow** | [127.0.0.1:8080](http://127.0.0.1:8080) | `admin` | Agendar e acompanhar o pipeline |
+| **Console do MinIO** | [127.0.0.1:9001](http://127.0.0.1:9001) | `olist` | Navegar pelos arquivos das camadas |
+| **API** (documentação) | [127.0.0.1:8000/docs](http://127.0.0.1:8000/docs) | sem login | Testar as rotas |
+| **API** (saúde) | [127.0.0.1:8000/saude](http://127.0.0.1:8000/saude) | sem login | Ver se está no ar e quantas linhas carregou |
+| **Postgres** | `127.0.0.1:5432`, banco `olist` | `postgres` | Consultar pelo DBeaver ou `psql` |
+
+Todas as senhas: `.\scripts\credenciais.ps1` (Linux/macOS: `./scripts/credenciais.sh`). Os endereços só funcionam no próprio computador.
+
+### No Metabase
+
+Entre, abra a coleção **Olist** (ou use a busca) e o painel **"Olist: visão geral"**. As abas:
+
+| Aba | O que mostra |
+|---|---|
+| **Vendas** | Faturamento, pedidos, ticket médio e frete; evolução por mês; Black Friday; categorias; mapa por estado; receita perdida |
+| **Logística** | Prazo real x prometido por estado, atraso por mês e vendedores com mais atraso |
+| **Clientes** | Nota média por faixa de atraso e por categoria |
+| **Pagamentos** | Participação de cada forma de pagamento e parcelas por faixa de valor |
+| **Vendedores** | Ranking e curva ABC |
+
+Alterações feitas à mão nas perguntas criadas pelo projeto são sobrescritas por `.\scripts\metabase.ps1`. Para um gráfico seu, salve com outro nome, ou edite `bi/paineis.py`.
+
+### No Airflow
+
+Abra o DAG **`olist_pipeline`**. A chave ao lado do nome liga o agendamento diário; **Trigger** roda agora. Clique numa execução e numa tarefa para ver o log.
+
+Se http://127.0.0.1:8080 não abrir num cluster criado **antes** de o Airflow entrar no projeto (a porta é definida na criação), use um túnel e mantenha a janela aberta:
+
+```powershell
+kubectl --context kind-olist -n olist port-forward svc/airflow-api-server 8080:8080
+```
+
+### No MinIO e no Postgres
+
+No console do MinIO, o bucket **`datalake`** tem as pastas `bronze/`, `silver/` e `gold/`, uma pasta por tabela, com arquivos Parquet. Para ver as linhas, consulte o Postgres:
+
+```sql
+SELECT mes, SUM(faturamento_com_frete) AS faturamento FROM gold.vendas_mensal GROUP BY mes ORDER BY mes;
+SELECT posicao, seller_id, faturamento_sem_frete, curva_abc FROM gold.ranking_vendedores ORDER BY posicao LIMIT 10;
+```
+
+### Problemas comuns
+
+| Sintoma | Causa provável | O que fazer |
+|---|---|---|
+| Nenhum endereço abre | Docker desligado ou cluster parado | Abra o Docker Desktop e rode `docker start olist-control-plane` |
+| Só o Metabase não abre | Ainda está iniciando, ou o Airflow o desligou porque o pipeline está rodando | Espere. Se nada estiver rodando e ele não voltar: `kubectl --context kind-olist -n olist scale deployment metabase --replicas=1` |
+| `subir` diz que a porta está em uso | Outro programa usa 3000, 5432, 8000, 8080, 9000 ou 9001 | Feche o programa (ou o Postgres instalado no computador) e rode de novo |
+| Painel vazio | O pipeline ainda não gravou a Gold | `.\scripts\spark.ps1 -Acao rodar -Job todos` e depois `.\scripts\metabase.ps1` |
+| Um job do Spark falhou | Veja a mensagem no log do driver | `kubectl --context kind-olist -n olist logs silver-driver` (troque `silver` pela etapa) |
+| Computador lento ou pods reiniciando | Pouca memória para o Docker | Feche outros programas, aumente a memória do Docker, ou suba com `-SemAirflow` |
+| Quero ver o que está rodando | — | `kubectl --context kind-olist -n olist get pods` |
 
 ## O que tem em cada pasta
 
