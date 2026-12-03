@@ -31,7 +31,7 @@ Período analisado: **jan/2017 a ago/2018** (o filtro vem da configuração; os 
 
 ```mermaid
 flowchart LR
-    subgraph kind [Cluster Kubernetes local (kind)]
+    subgraph kind ["Cluster Kubernetes local (kind)"]
         A[API Olist<br/>FastAPI] -->|Job de coleta| B[(Postgres<br/>schema raw)]
         C[(Postgres<br/>config_pipeline<br/>YAML)] --> D
         B --> D[PySpark<br/>Spark Operator]
